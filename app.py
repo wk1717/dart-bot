@@ -37,14 +37,14 @@ def load_recent(days):
 
 
 @st.cache_data(ttl=60)
-def load_trades():
-    return pd.DataFrame(bot.sb("GET", "trades?select=*&order=buy_date.desc"))
+def load_trades(mode):
+    return pd.DataFrame(bot.sb("GET", f"trades?select=*&mode=eq.{mode}&order=buy_date.desc"))
 
 
 @st.cache_data(ttl=60)
-def load_cash():
+def load_cash(mode):
     """봇이 매수·정산 때 저장한 예수금. 현금은 사고팔 때만 바뀜"""
-    rows = bot.sb("GET", "account?select=cash&id=eq.1")
+    rows = bot.sb("GET", f"account?select=cash&id=eq.{trader._CONF[mode]['account_id']}")
     return rows[0]["cash"] if rows else None
 
 
@@ -83,6 +83,41 @@ def list_html(df, right=()):
             f'<thead><tr style="border:none">{head}</tr></thead><tbody>{body}</tbody></table>')
 
 
+def history_html(trades, start, end):
+    """토스 거래내역처럼 날짜별로 구매·판매를 묶어서. 최근 날짜가 위. start~end(YYYYMMDD) 안의 것만"""
+    events = []
+    for t in trades.to_dict("records"):
+        name = html.escape(t["corp_name"])
+        events.append((t["buy_date"], 0, name, "구매", t["qty"], t["buy_price"], None))
+        if pd.notna(t["sell_date"]):
+            ret = t["sell_price"] / t["buy_price"] - 1 if pd.notna(t["sell_price"]) and pd.notna(t["buy_price"]) else None
+            events.append((t["sell_date"], 1, name, "판매", t["sell_qty"] if pd.notna(t["sell_qty"]) else t["qty"],
+                           t["sell_price"], ret))
+    events = [e for e in events if start <= e[0] <= end]
+    if not events:
+        return '<div style="opacity:.5;padding:16px 0">이 기간 거래 없음</div>'
+    events.sort(key=lambda e: (e[0], e[1]), reverse=True)  # 같은 날은 판매가 위
+    out, day = [], None
+    for d, _, name, kind, qty, price, ret in events:
+        if d != day:
+            day = d
+            dt = pd.to_datetime(d)
+            out.append(f'<div style="opacity:.55;font-size:.8rem;margin:22px 0 4px">'
+                       f'{dt.month}월 {dt.day}일 {"월화수목금토일"[dt.weekday()]}요일</div>')
+        qty = int(qty or 0)
+        if pd.isna(price):
+            right = '<span style="opacity:.5">체결 대기</span>' if kind == "구매" else '<span style="opacity:.5">정산 대기</span>'
+            sub = ""
+        else:
+            right = f"{price * qty:,.0f}원"
+            sub = f"{pct(ret * 100)}" if ret is not None else f"1주 {price:,.0f}원"
+        out.append(f'<div style="display:flex;justify-content:space-between;padding:10px 0">'
+                   f'<div><div style="font-weight:600">{name}</div>'
+                   f'<div style="opacity:.55;font-size:.8rem;color:{UP if kind == "구매" else DOWN}">{kind} {qty:,}주</div></div>'
+                   f'<div style="text-align:right"><div>{right}</div><div style="font-size:.8rem">{sub}</div></div></div>')
+    return "".join(out)
+
+
 def show(df, right=()):
     st.markdown(list_html(df, right), unsafe_allow_html=True)
 
@@ -101,6 +136,32 @@ def stats_view(view, *keep):
         "p값": view["p값"].map("{:.3f}".format),
         "판단": view["판단"],
     })
+
+
+PERIODS = {"1개월": 1, "3개월": 3, "6개월": 6, "1년": 12}
+
+
+def history_period(mode):
+    """토스처럼 기간 버튼 → 누르면 간편 기간 + 직접 선택. 기본 최근 1개월. (시작, 끝) YYYYMMDD"""
+    today = pd.Timestamp.today().normalize()
+    key = f"period_{mode}"
+    pick = st.session_state.get(key) or "1개월"
+    rng = st.session_state.get(f"range_{mode}") or ()
+    if pick == "직접 선택" and rng:
+        label = " ~ ".join(f"{d:%m.%d}" for d in rng)
+    else:
+        label = f"최근 {pick if pick in PERIODS else '1개월'}"
+    with st.popover(label):
+        pick = st.segmented_control("기간", [*PERIODS, "직접 선택"], default="1개월", key=key,
+                                    label_visibility="collapsed") or "1개월"
+        if pick == "직접 선택":
+            rng = st.date_input("기간", (today - pd.DateOffset(months=1), today), max_value=today,
+                                key=f"range_{mode}", label_visibility="collapsed")
+    if pick == "직접 선택" and rng:
+        start, end = rng[0], rng[-1]  # 시작만 고른 중이면 그날 하루
+    else:
+        start, end = today - pd.DateOffset(months=PERIODS.get(pick, 1)), today
+    return f"{start:%Y%m%d}", f"{end:%Y%m%d}"
 
 
 def price_slot():
@@ -198,13 +259,15 @@ with tab4:
         st.caption(f"매입 비율 = 사기로 한 주식 수 ÷ 지금 상장주식수{unknown}")
 
 with tab5:
+    mode = st.radio("계좌", ["mock", "real"], format_func=lambda m: trader._CONF[m]["label"], horizontal=True,
+                    label_visibility="collapsed")
     st.markdown(f"**대상** 전 거래일 {trader.CATEGORY} 공시 · 매입 비율 {trader.MIN_RATIO:.0%} 이상, 큰 순  \n"
-                f"**매수** 09:00 시초가 · 종목당 {trader.BUDGET // 10_000:,}만원 · 최대 {trader.MAX_HOLD}종목  \n"
+                f"**매수** 09:00 시초가 · 종목당 {trader._CONF[mode]["budget"] // 10_000:,}만원 · 최대 {trader.MAX_HOLD}종목  \n"
                 f"**매도** 매수일 포함 {trader.HOLD_DAYS}거래일째 종가")
 
     @st.fragment(run_every="10s")
-    def trade_board():
-        trades = load_trades()
+    def trade_board(mode):
+        trades = load_trades(mode)
         held = trades[trades["sell_date"].isna()] if len(trades) else trades
         try:
             now = load_now(tuple(held["stock_code"]), price_slot()) if len(held) else {}
@@ -218,7 +281,7 @@ with tab5:
             value, cost = int(value_each[filled].sum()), int(cost_each[filled].sum())
             pnl = int((value_each - cost_each)[filled].sum())
             try:
-                cash = load_cash()
+                cash = load_cash(mode)
             except Exception:  # 못 읽으면 총액만 숨김
                 cash = None
             total = f"총 {cash + value:,}원" if cash is not None else ""  # 체결 전 주문은 예수금에서 아직 안 빠짐
@@ -241,29 +304,18 @@ with tab5:
                         if f else '<div style="transform:translateY(50%)">-</div><div style="font-size:.8rem">&nbsp;</div>'  # 두 줄짜리 행과 높이 맞추고 가운데로
                         for r, v, c, f in zip(ret, value_each, cost_each, filled)],
             }).loc[order], right=["수량", "매수 평균가", "현재가", "평가금액", "수익률"])
-        past = trades[trades["sell_date"].notna()] if len(trades) else trades
         if trades.empty:
             st.info("아직 거래 없음")
-        elif len(past):
-            done = past.dropna(subset=["sell_price"])
+        else:
+            done = trades.dropna(subset=["sell_price"])
             ret = done["sell_price"] / done["buy_price"] - 1
             summary = (f'<span style="opacity:.5;font-size:.85rem;margin-left:8px">실현 수익률 '
                        f'{pct(ret.mean() * 100)} · {len(done)}건</span>' if len(done) else "")
-            table = list_html(pd.DataFrame({
-                "종목": past["corp_name"],
-                "매수일": pd.to_datetime(past["buy_date"]).dt.strftime("%m/%d"),
-                "상태": ["청산" if pd.notna(p) else "매도 주문 (정산 대기)" for p in past["sell_price"]],
-                "수량": past["sell_qty"].fillna(past["qty"]).astype(int).map("{:,}주".format),
-                "매수 평균가": past["buy_price"].map(lambda v: f"{v:,.0f}원" if pd.notna(v) else "-"),
-                "매도 평균가": past["sell_price"].map(lambda v: f"{v:,.0f}원" if pd.notna(v) else "-"),
-                "수익률": [pct(r) if pd.notna(r) else "-" for r in (past["sell_price"] / past["buy_price"] - 1) * 100],
-            }), right=["수량", "매수 평균가", "매도 평균가", "수익률"])
-            # 토스처럼 박스 없이 글자만 눌러서 펼침
-            st.markdown(f'<details style="margin-top:28px"><summary style="cursor:pointer;list-style:none;font-weight:600">'
-                        f'거래 내역 <span style="opacity:.4">›</span>{summary}</summary>{table}</details>',
-                        unsafe_allow_html=True)
+            st.markdown(f'<div style="margin-top:28px;font-weight:600">거래 내역{summary}</div>', unsafe_allow_html=True)
+            start, end = history_period(mode)
+            st.markdown(history_html(trades, start, end), unsafe_allow_html=True)
 
-    trade_board()
+    trade_board(mode)
 
 with tab2:
     days = st.select_slider("기간", [30, 90, 180, 365], value=90, format_func=lambda d: f"최근 {d}일")
