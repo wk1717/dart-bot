@@ -322,7 +322,7 @@ class TraderTest(unittest.TestCase):
              mock.patch("bot.alert_error") as alert:
             trader.fill_buy_prices()
         self.assertIn("sell_date=is.null", sb.call_args_list[0].args[1])  # buy_price 있어도 보유 중이면 다시 채움
-        sb.assert_called_with("PATCH", "trades?rcept_no=eq.1", {"qty": 10, "buy_price": 9870.0})
+        sb.assert_called_with("PATCH", "trades?mode=eq.mock&rcept_no=eq.1", {"qty": 10, "buy_price": 9870.0})
         self.assertEqual(sb.call_count, 2)  # GET 1번 + PATCH 1번
         self.assertIn("엑스", alert.call_args.args[0])
 
@@ -344,7 +344,7 @@ class TraderTest(unittest.TestCase):
              mock.patch("trader.fill", side_effect=fill), mock.patch("trader.fill_buy_prices"), \
              mock.patch("trader.save_cash") as save, mock.patch("trader.reconcile"), mock.patch("bot.send_telegram") as send:
             trader.settle("20261120")
-        sbm.assert_any_call("PATCH", "trades?rcept_no=eq.1", {"buy_price": 10000.0, "sell_price": 10500.0, "sell_qty": 10})
+        sbm.assert_any_call("PATCH", "trades?mode=eq.mock&rcept_no=eq.1", {"buy_price": 10000.0, "sell_price": 10500.0, "sell_qty": 10})
         text = send.call_args.args[0]
         self.assertIn("실패 나: KIS 500", text)
         self.assertIn("가 10주 +5.00%", text)
@@ -477,3 +477,18 @@ class TraderLedgerTest(unittest.TestCase):
             trader.buy("20261118")
         order.assert_not_called()
         self.assertIn("실패 에이: 장부 쓰기", send.call_args.args[0])
+
+
+class TraderModeTest(unittest.TestCase):
+    def test_real_mode_uses_real_server_keys_and_ledger(self):
+        import importlib
+        with mock.patch.dict(os.environ, {"KIS_MODE": "real", "KIS_REAL_ACCOUNT": "11112222-01"}):
+            real = importlib.reload(trader)
+            self.assertIn("openapi.koreainvestment.com:9443", real.BASE)
+            self.assertTrue(all(v.startswith("T") for v in real.TR.values()))  # 모의(V) 거래 ID가 섞이면 안 됨
+            self.assertEqual(real.ENV_KEYS, ["KIS_REAL_APP_KEY", "KIS_REAL_APP_SECRET", "KIS_REAL_ACCOUNT"])
+            self.assertEqual(real.account(), {"CANO": "11112222", "ACNT_PRDT_CD": "01"})
+            self.assertEqual(real.book("select=*"), "trades?mode=eq.real&select=*")
+            self.assertNotEqual(real.TOKEN_PATH.name, "kis_token.json")
+        importlib.reload(trader)  # 다른 테스트는 모의 기준
+        self.assertEqual(trader.MODE, "mock")
