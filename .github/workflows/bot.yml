@@ -3,7 +3,7 @@ name: dart-bot
 on:
   # GitHub schedule은 몇 시간씩 밀려서 안 씀. cron-job.org가 dispatch로 실행
   # 수집: 평일 KST 08:00~18:50 10분마다, 요약: 평일 KST 19:05
-  # 모의투자: 매수 평일 08:40 (실패분 09:05 재시도), 매도 평일 15:20, 수익 정산 평일 15:40
+  # 매매(모의·실전): 매수 평일 08:40 (실패분 09:05 재시도), 매도 평일 15:20, 수익 정산 평일 15:40
   workflow_dispatch:
     inputs:
       command:
@@ -30,12 +30,19 @@ jobs:
       KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
       KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
       KIS_ACCOUNT: ${{ secrets.KIS_ACCOUNT }}
+      KIS_REAL_APP_KEY: ${{ secrets.KIS_REAL_APP_KEY }}
+      KIS_REAL_APP_SECRET: ${{ secrets.KIS_REAL_APP_SECRET }}
+      KIS_REAL_ACCOUNT: ${{ secrets.KIS_REAL_ACCOUNT }}
     steps:
       - uses: actions/checkout@v5
       - name: run
         run: |
           case "${{ inputs.command }}" in
             summary) python3 bot.py summary ;;
-            buy|sell|settle) python3 trader.py ${{ inputs.command }} ;;
+            buy|sell|settle)  # 모의·실전 따로. 하나가 실패해도 다른 하나는 돎
+              s=0
+              python3 trader.py ${{ inputs.command }} || s=1
+              KIS_MODE=real python3 trader.py ${{ inputs.command }} || s=1
+              exit $s ;;
             *) python3 bot.py ;;
           esac
