@@ -3,7 +3,7 @@ name: dart-bot
 on:
   # GitHub schedule은 몇 시간씩 밀려서 안 씀. cron-job.org가 dispatch로 실행
   # 수집: 평일 KST 08:00~18:50 10분마다, 요약: 평일 KST 19:05
-  # 모의투자: 매수 평일 08:40 (실패분 09:05 재시도), 매도 평일 15:20, 수익 정산 평일 15:40
+  # 매매(모의·실전): 매수 평일 08:40 (실패분 09:05 재시도), 매도 평일 15:20, 수익 정산 평일 15:40
   workflow_dispatch:
     inputs:
       command:
@@ -30,12 +30,26 @@ jobs:
       KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
       KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
       KIS_ACCOUNT: ${{ secrets.KIS_ACCOUNT }}
+      KIS_REAL_APP_KEY: ${{ secrets.KIS_REAL_APP_KEY }}
+      KIS_REAL_APP_SECRET: ${{ secrets.KIS_REAL_APP_SECRET }}
+      KIS_REAL_ACCOUNT: ${{ secrets.KIS_REAL_ACCOUNT }}
     steps:
       - uses: actions/checkout@v5
       - name: run
+        if: ${{ !contains(fromJSON('["buy","sell","settle"]'), inputs.command) }}
         run: |
           case "${{ inputs.command }}" in
             summary) python3 bot.py summary ;;
-            buy|sell|settle) python3 trader.py ${{ inputs.command }} ;;
             *) python3 bot.py ;;
           esac
+      # 모의·실전은 단계를 나누고 시간 제한도 따로. 모의가 멈추거나 실패해도 실전은 돎
+      - name: 모의
+        if: ${{ contains(fromJSON('["buy","sell","settle"]'), inputs.command) }}
+        timeout-minutes: 4
+        run: python3 trader.py ${{ inputs.command }}
+      - name: 실전
+        if: ${{ !cancelled() && contains(fromJSON('["buy","sell","settle"]'), inputs.command) }}
+        timeout-minutes: 4
+        env:
+          KIS_MODE: real
+        run: python3 trader.py ${{ inputs.command }}

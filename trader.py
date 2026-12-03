@@ -1,4 +1,5 @@
-"""모의투자 봇 (한국투자증권 모의계좌)
+"""자동매매 봇 (한국투자증권). KIS_MODE=real이면 실전 계좌, 없으면 모의 계좌
+두 계좌가 같은 신호로 따로 삼. 장부(trades)와 잔고(account)는 계좌별로 나눔
 
 python3 trader.py buy    08:40 실행. 전 거래일 자사주취득 공시 종목을 시장가 매수 → 09:00 시가 체결
                          09:05에 한 번 더 실행. 08:40 주문이 거절된 것만 다시 삼 (산 건 trades에 있어서 건너뜀)
@@ -23,14 +24,36 @@ from datetime import date, datetime
 import bot
 import prices
 
-BASE = "https://openapivts.koreainvestment.com:29443"  # 모의투자 서버
-TOKEN_PATH = bot.ROOT / "data" / "kis_token.json"
+MODE = os.environ.get("KIS_MODE", "mock")  # .env로는 안 바뀜 (import 때 읽음). 실행할 때 직접 줌
+_CONF = {
+    "mock": {"base": "https://openapivts.koreainvestment.com:29443", "env": "KIS_", "label": "모의투자",
+             "budget": 1_000_000, "account_id": 1, "token": "kis_token.json",
+             "tr": {"balance": "VTTC8434R", "buy": "VTTC0012U", "sell": "VTTC0011U", "fill": "VTTC8001R"}},
+    "real": {"base": "https://openapi.koreainvestment.com:9443", "env": "KIS_REAL_", "label": "실전",
+             "budget": 100_000, "account_id": 2, "token": "kis_token_real.json",
+             "tr": {"balance": "TTTC8434R", "buy": "TTTC0012U", "sell": "TTTC0011U", "fill": "TTTC0081R"}},
+}
+if MODE not in _CONF:
+    sys.exit(f"KIS_MODE는 mock 또는 real: {MODE}")
+CONF = _CONF[MODE]
+BASE = CONF["base"]
+TOKEN_PATH = bot.ROOT / "data" / CONF["token"]  # 모의 토큰을 실전 서버에 보내지 않게 따로
+TR = CONF["tr"]
 CATEGORY = "자사주취득"
-BUDGET = 1_000_000   # 종목당
+BUDGET = CONF["budget"]  # 종목당. 실전은 작게 시작
 MAX_HOLD = 10
 HOLD_DAYS = 3        # 산 날 포함
 MIN_RATIO = 0.01     # 매입 비율 하한
-ENV_KEYS = ["KIS_APP_KEY", "KIS_APP_SECRET", "KIS_ACCOUNT"]
+ENV_KEYS = [CONF["env"] + k for k in ("APP_KEY", "APP_SECRET", "ACCOUNT")]
+
+
+def env(name):
+    return os.environ[CONF["env"] + name]
+
+
+def book(q):
+    """이 계좌 장부만"""
+    return f"trades?mode=eq.{MODE}&{q}"
 
 
 def check_env():
@@ -63,8 +86,8 @@ def token():
         if t["expires"] > time.time() + 600:
             return t["token"]
     res = _http("POST", "/oauth2/tokenP", {}, {"grant_type": "client_credentials",
-                                              "appkey": os.environ["KIS_APP_KEY"],
-                                              "appsecret": os.environ["KIS_APP_SECRET"]})
+                                              "appkey": env("APP_KEY"),
+                                              "appsecret": env("APP_SECRET")})
     TOKEN_PATH.parent.mkdir(parents=True, exist_ok=True)
     TOKEN_PATH.write_text(json.dumps({"token": res["access_token"], "expires": time.time() + res["expires_in"]}))
     return res["access_token"]
@@ -74,8 +97,8 @@ def kis(method, path, tr_id, params=None, body=None):
     time.sleep(1)  # 모의투자는 초당 호출 제한이 빡빡함 (0.5초는 EGW00201 걸림)
     if params:
         path += "?" + urllib.parse.urlencode(params)
-    headers = {"authorization": f"Bearer {token()}", "appkey": os.environ["KIS_APP_KEY"],
-               "appsecret": os.environ["KIS_APP_SECRET"], "tr_id": tr_id, "custtype": "P"}
+    headers = {"authorization": f"Bearer {token()}", "appkey": env("APP_KEY"),
+               "appsecret": env("APP_SECRET"), "tr_id": tr_id, "custtype": "P"}
     try:
         res = _http(method, path, headers, body)
     except RuntimeError as e:
@@ -90,7 +113,7 @@ def kis(method, path, tr_id, params=None, body=None):
 
 
 def account():
-    cano, prdt = os.environ["KIS_ACCOUNT"].split("-")
+    cano, prdt = env("ACCOUNT").split("-")
     return {"CANO": cano, "ACNT_PRDT_CD": prdt}
 
 
@@ -121,7 +144,7 @@ def buyback_qty(detail, rcept_no):
 
 
 def balance():
-    return kis("GET", "/uapi/domestic-stock/v1/trading/inquire-balance", "VTTC8434R", {
+    return kis("GET", "/uapi/domestic-stock/v1/trading/inquire-balance", TR["balance"], {
         **account(), "AFHR_FLPR_YN": "N", "OFL_YN": "", "INQR_DVSN": "02", "UNPR_DVSN": "01",
         "FUND_STTL_ICLD_YN": "N", "FNCG_AMT_AUTO_RDPT_YN": "N", "PRCS_DVSN": "00",
         "CTX_AREA_FK100": "", "CTX_AREA_NK100": ""})
@@ -134,12 +157,12 @@ def holdings():
 def save_cash():
     """화면용 계좌 잔고. 예수금은 D+2 기준 (결제 전 매매까지 반영)"""
     o = balance()["output2"][0]
-    bot.sb("POST", "account", {"id": 1, "cash": int(o["prvs_rcdl_excc_amt"]), "total": int(o["tot_evlu_amt"]),
+    bot.sb("POST", "account", {"id": CONF["account_id"], "cash": int(o["prvs_rcdl_excc_amt"]), "total": int(o["tot_evlu_amt"]),
                                "updated_at": f"{datetime.now():%Y-%m-%d %H:%M}"}, "resolution=merge-duplicates")
 
 
 def order(side, code, qty):
-    tr_id = {"buy": "VTTC0012U", "sell": "VTTC0011U"}[side]
+    tr_id = TR[side]
     res = kis("POST", "/uapi/domestic-stock/v1/trading/order-cash", tr_id, body={
         **account(), "PDNO": code, "ORD_DVSN": "01", "ORD_QTY": str(qty), "ORD_UNPR": "0"})  # 01 = 시장가
     return res["output"]["ODNO"]
@@ -148,7 +171,7 @@ def order(side, code, qty):
 def fill(code, side, day):
     """그날 그 종목 매수(매도) 체결 (수량, 평균가). 없으면 None
     모의투자는 주문별 목록(output1)이 늘 비어 옴 → 종목·매수매도·날짜로 좁힌 합계(output2)를 씀"""
-    res = kis("GET", "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", "VTTC8001R", {
+    res = kis("GET", "/uapi/domestic-stock/v1/trading/inquire-daily-ccld", TR["fill"], {
         **account(), "INQR_STRT_DT": day, "INQR_END_DT": day, "SLL_BUY_DVSN_CD": {"sell": "01", "buy": "02"}[side],
         "INQR_DVSN": "00", "PDNO": code, "CCLD_DVSN": "01", "ORD_GNO_BRNO": "", "ODNO": "", "INQR_DVSN_3": "00",
         "INQR_DVSN_1": "", "CTX_AREA_FK100": "", "CTX_AREA_NK100": ""})  # CCLD_DVSN 01 = 체결된 것만
@@ -204,13 +227,13 @@ def settle_lines(trades, filled, closed):
 
 def fill_buy_prices():
     """보유 중인 거래의 매수 체결가·수량을 매번 다시 채움 (부분 체결 뒤 더 체결될 수 있음). 체결 없으면 다음에"""
-    for t in bot.sb("GET", "trades?select=rcept_no,stock_code,corp_name,buy_date&sell_date=is.null"):
+    for t in bot.sb("GET", book("select=rcept_no,stock_code,corp_name,buy_date&sell_date=is.null")):
         try:
             b = fill(t["stock_code"], "buy", t["buy_date"])
             if b:
-                bot.sb("PATCH", f"trades?rcept_no=eq.{t['rcept_no']}", {"qty": b[0], "buy_price": b[1]})
+                bot.sb("PATCH", book(f"rcept_no=eq.{t['rcept_no']}"), {"qty": b[0], "buy_price": b[1]})
         except Exception as e:  # 화면용이라 실패해도 정산·잔고 저장은 계속
-            bot.alert_error(f"trader 매수가 채우기 {t['corp_name']}: {type(e).__name__}: {e}")
+            bot.alert_error(f"trader {MODE} 매수가 채우기 {t['corp_name']}: {type(e).__name__}: {e}")
 
 
 def buy(today=None):
@@ -219,7 +242,7 @@ def buy(today=None):
     days = trading_days(today)
     rows = bot.sb("GET", f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm"
                          f"&category=eq.{CATEGORY}&rcept_dt=gt.{days[-2]}&corp_cls=in.({','.join(bot.LISTED)})")
-    trades = bot.sb("GET", "trades?select=rcept_no,stock_code,sell_date")
+    trades = bot.sb("GET", book("select=rcept_no,stock_code,sell_date"))
     open_ = [t for t in trades if not t["sell_date"]]
     signals = pick_signals(rows, days, {t["rcept_no"] for t in trades}, {t["stock_code"] for t in open_})
     in_account = holdings()  # 장부엔 없는데 계좌에 있는 종목은 안 삼 (장부 쓰기가 실패했던 경우 등)
@@ -247,9 +270,9 @@ def buy(today=None):
             lines.append(f"건너뜀 {r['corp_name']}: 장부에 없는데 계좌에 있음")
             continue
         # 장부에 먼저 쓰고 주문 → 주문 뒤 장부 쓰기가 실패해도 09:05 재실행이 같은 주문을 또 내지 않음
-        key = f"trades?rcept_no=eq.{r['rcept_no']}"
+        key = book(f"rcept_no=eq.{r['rcept_no']}")
         try:
-            bot.sb("POST", "trades", {"rcept_no": r["rcept_no"], "stock_code": r["stock_code"],
+            bot.sb("POST", "trades", {"mode": MODE, "rcept_no": r["rcept_no"], "stock_code": r["stock_code"],
                                       "corp_name": r["corp_name"], "qty": qty, "buy_date": today})
         except Exception as e:  # 장부에 못 쓰면 주문도 안 냄
             lines.append(f"실패 {r['corp_name']}: 장부 쓰기 {e}")
@@ -276,7 +299,7 @@ def sell(today=None):
     days = trading_days(today)
     held = holdings()
     lines = []
-    for t in bot.sb("GET", "trades?select=rcept_no,stock_code,corp_name,buy_date&sell_date=is.null"):
+    for t in bot.sb("GET", book("select=rcept_no,stock_code,corp_name,buy_date&sell_date=is.null")):
         if not due_to_sell(t["buy_date"], days):
             continue
         qty = held.get(t["stock_code"], 0)  # 부분 체결도 있으니 실제 잔고 기준
@@ -285,7 +308,7 @@ def sell(today=None):
         except Exception as e:
             lines.append(f"실패 {t['corp_name']}: {e}")
             continue
-        bot.sb("PATCH", f"trades?rcept_no=eq.{t['rcept_no']}", {"sell_date": today, "sell_odno": odno})
+        bot.sb("PATCH", book(f"rcept_no=eq.{t['rcept_no']}"), {"sell_date": today, "sell_odno": odno})
         lines.append(f"매도 {t['corp_name']}({t['stock_code']}) {qty}주" if qty else f"정리 {t['corp_name']}: 잔고 없음")
     report("매도", lines)
 
@@ -294,10 +317,10 @@ def settle(today=None):
     check_env()
     today = today or date.today().strftime("%Y%m%d")
     fill_buy_prices()  # 09:05 뒤 재시도·추가 체결분
-    trades = bot.sb("GET", "trades?select=rcept_no,corp_name,stock_code,buy_date,sell_date"
-                           "&sell_odno=not.is.null&sell_price=is.null")
+    trades = bot.sb("GET", book("select=rcept_no,corp_name,stock_code,buy_date,sell_date"
+                           "&sell_odno=not.is.null&sell_price=is.null"))
     if trades:
-        closed = bot.sb("GET", "trades?select=buy_price,sell_price,sell_qty&sell_price=not.is.null")
+        closed = bot.sb("GET", book("select=buy_price,sell_price,sell_qty&sell_price=not.is.null"))
         filled, ok, failed = {}, [], []
         for t in trades:  # 한 종목 조회가 실패해도 나머지는 정산. 실패한 건 내일 다시
             try:
@@ -308,7 +331,7 @@ def settle(today=None):
                 failed.append(f"실패 {t['corp_name']}: {e}")
         updates, lines = settle_lines(ok, filled, closed)
         for rcept_no, row in updates:
-            bot.sb("PATCH", f"trades?rcept_no=eq.{rcept_no}", row)
+            bot.sb("PATCH", book(f"rcept_no=eq.{rcept_no}"), row)
         report("수익", failed + lines)
     else:
         print("정산할 거래 없음")
@@ -319,22 +342,22 @@ def settle(today=None):
 def reconcile():
     """장부(trades 보유 중)와 KIS 잔고의 종목·수량 비교. 어긋나면 알림. 매도 체결(15:30) 뒤에 돌려야 맞음"""
     check_env()
-    book = {t["stock_code"]: (t["corp_name"], t["qty"] or 0)
-            for t in bot.sb("GET", "trades?select=stock_code,corp_name,qty&sell_date=is.null")}
+    ledger = {t["stock_code"]: (t["corp_name"], t["qty"] or 0)
+              for t in bot.sb("GET", book("select=stock_code,corp_name,qty&sell_date=is.null"))}
     real = holdings()
     lines = []
-    for code in sorted(set(book) | set(real)):
-        name, want = book.get(code, (code, 0))
+    for code in sorted(set(ledger) | set(real)):
+        name, want = ledger.get(code, (code, 0))
         if want != real.get(code, 0):
             lines.append(f"{name}({code}) 장부 {want:,}주 · 계좌 {real.get(code, 0):,}주")
     if lines:
         report("대사 불일치", lines)
     else:
-        print(f"대사 일치: {len(book)}종목")
+        print(f"대사 일치: {len(ledger)}종목")
 
 
 def report(kind, lines):
-    text = f"{ {'매수': '📈', '매도': '📉', '대사 불일치': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} 모의투자 {kind}\n" + ("\n".join(lines) or "대상 없음")
+    text = f"{ {'매수': '📈', '매도': '📉', '대사 불일치': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
     print(text)
     if lines:
         bot.send_telegram(text)
@@ -348,5 +371,5 @@ if __name__ == "__main__":
     try:
         run()
     except Exception as e:
-        bot.alert_error(f"trader {cmd[0]}: {type(e).__name__}: {e}")
+        bot.alert_error(f"trader {MODE} {cmd[0]}: {type(e).__name__}: {e}")
         sys.exit(f"실패: {type(e).__name__}: {e}")
