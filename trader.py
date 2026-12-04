@@ -28,10 +28,10 @@ MODE = os.environ.get("KIS_MODE", "mock")  # .env로는 안 바뀜 (import 때 �
 _CONF = {
     "mock": {"base": "https://openapivts.koreainvestment.com:29443", "env": "KIS_", "label": "모의투자",
              "budget": 1_000_000, "account_id": 1, "token": "kis_token.json",
-             "tr": {"balance": "VTTC8434R", "buy": "VTTC0012U", "sell": "VTTC0011U", "fill": "VTTC8001R"}},
+             "tr": {"balance": "VTTC8434R", "buy": "VTTC0012U", "sell": "VTTC0011U", "fill": "VTTC8001R", "psbl": "VTTC8908R"}},
     "real": {"base": "https://openapi.koreainvestment.com:9443", "env": "KIS_REAL_", "label": "실전",
              "budget": 100_000, "account_id": 2, "token": "kis_token_real.json",
-             "tr": {"balance": "TTTC8434R", "buy": "TTTC0012U", "sell": "TTTC0011U", "fill": "TTTC0081R"}},
+             "tr": {"balance": "TTTC8434R", "buy": "TTTC0012U", "sell": "TTTC0011U", "fill": "TTTC0081R", "psbl": "TTTC8908R"}},
 }
 if MODE not in _CONF:
     sys.exit(f"KIS_MODE는 mock 또는 real: {MODE}")
@@ -122,6 +122,14 @@ def quote(code):
     res = kis("GET", "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
               {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
     return int(res["output"]["stck_prpr"]), int(res["output"]["lstn_stcn"])
+
+
+def max_buy_qty(code):
+    """시장가로 지금 살 수 있는 최대 주 수. 시장가는 상한가(+30%) 기준으로 증거금을 잡아서 10만원어치보다 적게 나옴"""
+    res = kis("GET", "/uapi/domestic-stock/v1/trading/inquire-psbl-order", TR["psbl"],
+              {**account(), "PDNO": code, "ORD_UNPR": "0", "ORD_DVSN": "01",
+               "CMA_EVLU_AMT_ICLD_YN": "N", "OVRS_ICLD_YN": "N"})
+    return int(res["output"]["max_buy_qty"])
 
 
 def dart_buyback(corp_code, bgn, end):
@@ -268,6 +276,14 @@ def buy(today=None):
             continue
         if r["stock_code"] in in_account:
             lines.append(f"건너뜀 {r['corp_name']}: 장부에 없는데 계좌에 있음")
+            continue
+        try:
+            qty = min(qty, max_buy_qty(r["stock_code"]))  # 현금이 모자라면 살 수 있는 만큼만
+        except Exception as e:
+            lines.append(f"실패 {r['corp_name']}: 매수가능 조회 {e}")
+            continue
+        if qty == 0:
+            lines.append(f"건너뜀 {r['corp_name']}: 현금 부족")
             continue
         # 장부에 먼저 쓰고 주문 → 주문 뒤 장부 쓰기가 실패해도 09:05 재실행이 같은 주문을 또 내지 않음
         key = book(f"rcept_no=eq.{r['rcept_no']}")
