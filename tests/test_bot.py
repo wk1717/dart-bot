@@ -278,7 +278,7 @@ class TraderTest(unittest.TestCase):
 
     def test_buy_skips_small_and_buys_bigger_first(self):
         rows = [{"rcept_no": n, "rcept_dt": "20261117", "corp_code": n, "stock_code": n, "corp_name": n,
-                 "report_nm": "주요사항보고서(자기주식취득결정)"} for n in ["small", "mid", "big"]]
+                 "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"} for n in ["small", "mid", "big"]]
         size = {"small": "500", "mid": "2000", "big": "5000"}  # 상장주식 10만주 → 0.5%, 2%, 5%
         sb_calls = []
 
@@ -396,7 +396,7 @@ class BacktestTest(unittest.TestCase):
 class TraderLedgerTest(unittest.TestCase):
     """주문 전에 장부부터 쓰고, 끝나면 장부와 계좌를 맞춰봄"""
     ROW = {"rcept_no": "r1", "rcept_dt": "20261117", "corp_code": "c", "stock_code": "A", "corp_name": "에이",
-           "report_nm": "주요사항보고서(자기주식취득결정)"}
+           "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}
 
     def run_buy(self, order, in_account=(), cap=10**9):
         calls = []
@@ -484,6 +484,71 @@ class TraderLedgerTest(unittest.TestCase):
             trader.buy("20261118")
         order.assert_not_called()
         self.assertIn("실패 에이: 장부 쓰기", send.call_args.args[0])
+
+
+class BonusTest(unittest.TestCase):
+    """무상증자: 자사주 다음 자리, 8거래일째 또는 권리락 전에 팖"""
+    BUYBACK = {"rcept_no": "20261117000001", "rcept_dt": "20261117", "corp_code": "c1", "stock_code": "A",
+               "corp_name": "에이", "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}
+    BONUS = {"rcept_no": "20261117000002", "rcept_dt": "20261117", "corp_code": "c2", "stock_code": "B",
+             "corp_name": "비", "report_nm": "주요사항보고서(무상증자결정)", "category": "무상증자"}
+
+    def test_which_bonus_counts(self):
+        self.assertTrue(trader.is_bonus(self.BONUS))
+        for nm in ["주요사항보고서(유무상증자결정)", "주요사항보고서(무상증자결정)(자회사의 주요경영사항)"]:
+            self.assertFalse(trader.is_bonus({**self.BONUS, "report_nm": nm}))
+
+    def test_ex_rights_soon(self):
+        # 기준일 목 20261126 → 권리락 수 25일 → 화 24일까지 팔아야 함
+        self.assertFalse(trader.ex_rights_soon("20261120", "20261126"))  # 금: 사이 평일 월화수 3일
+        self.assertTrue(trader.ex_rights_soon("20261123", "20261126"))   # 월: 화수 2일 → 하루 일찍 팖
+        self.assertTrue(trader.ex_rights_soon("20261124", "20261126"))
+        self.assertTrue(trader.ex_rights_soon("20261127", "20261126"))   # 이미 지남
+
+    def test_bonus_holds_longer(self):
+        days = ["20261110", "20261111", "20261112", "20261113", "20261116", "20261117"]
+        self.assertTrue(trader.due_to_sell("20261112", days))                       # 자사주 3일째 넘음
+        self.assertFalse(trader.due_to_sell("20261110", days, trader.BONUS_HOLD))   # 무상증자 7일째
+        self.assertTrue(trader.due_to_sell("20261110", days + ["20261118"], trader.BONUS_HOLD))
+
+    def test_buy_puts_bonus_after_buyback(self):
+        def sb(method, path, body=None, *a, **k):
+            return [self.BONUS, self.BUYBACK] if path.startswith("disclosures") else []
+
+        with mock.patch.object(trader, "MAX_HOLD", 1), mock.patch("trader.check_env"), \
+             mock.patch("trader.trading_days", return_value=TraderTest.DAYS), mock.patch("bot.sb", sb), \
+             mock.patch("trader.dart_buyback", return_value={self.BUYBACK["rcept_no"]: "5000"}), \
+             mock.patch("trader.dart_bonus", return_value={self.BONUS["rcept_no"]: "20261215"}), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=10**9), \
+             mock.patch("trader.holdings", return_value={}), mock.patch("trader.order", return_value="1") as order, \
+             mock.patch("bot.send_telegram"), mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
+            trader.buy("20261118")
+            order.assert_called_once_with("buy", "A", 100)  # 자리 1개 → 자사주 먼저
+            with mock.patch.object(trader, "MAX_HOLD", 2):
+                order.reset_mock()
+                trader.buy("20261118")
+            self.assertEqual([c.args[1] for c in order.call_args_list], ["A", "B"])
+
+    def test_sell_bonus_before_ex_rights(self):
+        trade = {"rcept_no": self.BONUS["rcept_no"], "stock_code": "B", "corp_name": "비", "buy_date": "20261118"}
+        patched = []
+
+        def sb(method, path, body=None, *a, **k):
+            if method == "PATCH":
+                patched.append(path)
+            return [self.BONUS] if path.startswith("disclosures") else [trade]
+
+        def run(today, base):
+            patched.clear()
+            with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=["20261118", "20261119"]), \
+                 mock.patch("bot.sb", sb), mock.patch("trader.dart_bonus", return_value={trade["rcept_no"]: base}), \
+                 mock.patch("trader.holdings", return_value={"B": 10}), mock.patch("trader.order", return_value="9"), \
+                 mock.patch("bot.send_telegram"):
+                trader.sell(today)
+            return bool(patched)
+
+        self.assertFalse(run("20261120", "20261215"))  # 3일째지만 무상증자라 안 팖
+        self.assertTrue(run("20261120", "20261125"))   # 권리락(24일) 전 거래일 근처 → 팖
 
 
 class TraderModeTest(unittest.TestCase):

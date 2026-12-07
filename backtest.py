@@ -6,10 +6,12 @@ python3 backtest.py   (buyback.py를 먼저 돌려서 data/ 캐시가 있어야 
 매입 비율 1% 이상 큰 순 · 매수일 포함 3거래일째 종가 매도
 비용: 매매 수수료 양쪽 + 매도 증권거래세
 결과는 data/backtest.csv (날짜별 평가금액, 코스피·코스닥 같은 돈 넣었을 때)
+무상증자도 같이 사면 어떤지 보유일별로 비교 (권리락 전날까지는 팖. 가격이 수정주가가 아니라서)
 """
 import csv
 import json
 from collections import defaultdict
+from datetime import date, datetime, timedelta
 
 import analyze
 import bot
@@ -20,16 +22,18 @@ START_CASH = 10_000_000
 FEE = 0.00015   # 매매 수수료 (KIS 온라인 기준, 계좌마다 다름)
 TAX = 0.0020    # 매도 증권거래세 2026년 (코스피는 농특세 포함 0.20%, 코스닥 0.20%)
 OUT_PATH = bot.ROOT / "data" / "backtest.csv"
+BONUS_PATH = bot.ROOT / "data" / "bonus_detail.json"
+BONUS_HOLDS = [5, 8, 10]
 
 
 def simulate(signals, days, prices, fee=FEE, tax=TAX):
-    """signals: {매수일: [(매입 비율, 종목코드, 이름)]}, days: 거래일 목록, prices: {코드: {날짜: (시가, 종가, 전날 종가)}}
+    """signals: {매수일: [(매입 비율, 종목코드, 이름[, 보유일, 늦어도 팔 날])]} (뒤 둘은 같이 줌), days: 거래일 목록, prices: {코드: {날짜: (시가, 종가, 전날 종가)}}
     → (날짜별 평가금액, 거래 목록)"""
     cash, held, trades, equity, last = START_CASH, [], [], [], {}
     for n, d in enumerate(days):
         # 아침: 봇은 08:40에 사고 15:20에 팖 → 오늘 팔 종목도 아직 보유 수에 들어감
         codes = {h["code"] for h in held}
-        for ratio, code, name in sorted(signals.get(d, []), reverse=True):
+        for ratio, code, name, *opt in sorted(signals.get(d, []), reverse=True):
             if len(held) >= trader.MAX_HOLD:
                 break
             px = prices.get(code, {}).get(d)
@@ -40,13 +44,15 @@ def simulate(signals, days, prices, fee=FEE, tax=TAX):
                 continue
             cash -= qty * px[0] * (1 + fee)
             codes.add(code)
-            held.append({"code": code, "name": name, "qty": qty, "buy": px[0], "buy_date": d, "n": n})
+            hold, last_day = opt or (trader.HOLD_DAYS, None)
+            held.append({"code": code, "name": name, "qty": qty, "buy": px[0], "buy_date": d, "n": n,
+                         "hold": hold, "last_day": last_day})
         # 장 마감: 3거래일째 종가로 팖. 거래정지면 다시 거래되는 날 종가로
         for h in held[:]:
             px = prices[h["code"]].get(d)
             if px:
                 last[h["code"]] = px[1]
-            if n - h["n"] >= trader.HOLD_DAYS - 1 and px:
+            if px and (n - h["n"] >= h["hold"] - 1 or (h["last_day"] and d >= h["last_day"])):
                 cash += h["qty"] * px[1] * (1 - fee - tax)
                 held.remove(h)
                 net = px[1] * (1 - fee - tax) / (h["buy"] * (1 + fee)) - 1
@@ -95,6 +101,43 @@ def load():
     return signals, [d for d in days if d >= start], prices
 
 
+def bonus_detail(corp_code):
+    return trader.dart_bonus(corp_code, "20231101", date.today().strftime("%Y%m%d"))
+
+
+def shift(day, n):
+    return (datetime.strptime(day, "%Y%m%d") + timedelta(days=n)).strftime("%Y%m%d")
+
+
+def load_bonus(days, prices, hold):
+    """무상증자 신호. 권리락(기준일 전 거래일)이 오면 그 전날 종가로 팖, 사는 날이 이미 권리락 뒤면 안 삼"""
+    corp = {r["rcept_no"]: r for r in bot.sb("GET", "disclosures?select=rcept_no,corp_code,corp_name&category=eq.무상증자")}
+    events = [e for e in analyze.load_events() if trader.is_bonus(e) and e["corp_cls"] in bot.LISTED]
+    detail = buyback.cached(BONUS_PATH, sorted({corp[e["rcept_no"]]["corp_code"] for e in events}), bonus_detail)
+    signals, skipped = defaultdict(list), 0
+    for e in events:
+        record = corp[e["rcept_no"]]
+        found = detail.get(record["corp_code"]) or {}
+        # 다시 내거나 정정하면 접수번호가 바뀜 → 한 달 안에 낸 것 중 가장 이른 것
+        later = sorted(k for k in found if e["rcept_dt"] <= k[:8] <= shift(e["rcept_dt"], 30))
+        base = found.get(e["rcept_no"]) or (found[later[0]] if later else None)
+        buy_day = next((d for d in days if d > e["rcept_dt"]), None)
+        if not base or not buy_day:
+            skipped += 1
+            continue
+        ex = max((d for d in days if d < base), default=None)  # 권리락일
+        last_day = max((d for d in days if d < ex), default=None) if ex else None
+        if not last_day or last_day < buy_day:
+            skipped += 1
+            continue
+        if e["stock_code"] not in prices:
+            rows = analyze.load_prices(e["stock_code"])
+            prices[e["stock_code"]] = {d: (o, c, rows[i - 1][2]) for i, (d, o, c) in enumerate(rows) if i}
+        # 자리 다툼에선 자사주 뒤로 (매입 비율 하한과 같은 값)
+        signals[buy_day].append((trader.MIN_RATIO, e["stock_code"], record["corp_name"], hold, last_day))
+    return signals, skipped
+
+
 def report(equity, trades, days, label):
     values = [v for _, v in equity]
     rets = [t["ret"] for t in trades]
@@ -113,6 +156,18 @@ def main():
     index = {s: dict((d, c) for d, _, c in analyze.load_prices(s)) for s in ["KOSPI", "KOSDAQ"]}
     for s, px in index.items():
         print(f"[{s}] 같은 기간 {px[days[-1]] / px[days[0]] - 1:+.1%}")
+
+    for hold in BONUS_HOLDS:
+        bonus, skipped = load_bonus(days, prices, hold)
+        both = defaultdict(list, {d: list(v) for d, v in signals.items()})
+        for d, v in bonus.items():
+            both[d] += v
+        eq, tr = simulate(both, days, prices)
+        report(eq, tr, days, f"+무상증자 {hold}일")
+        b = [t["ret"] for t in tr if t["last_day"]]
+        if b:
+            print(f"    무상증자만 {len(b)}건, 거래당 평균 {sum(b) / len(b):+.2%}, 승률 {sum(r > 0 for r in b) / len(b):.0%}"
+                  f"  (기준일 모름·이미 권리락 {skipped}건 제외)")
 
     by_year = defaultdict(list)
     for t in trades:
