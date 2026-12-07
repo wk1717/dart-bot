@@ -1,0 +1,45 @@
+name: stats
+
+on:
+  # 주 1회 주가 갱신 → 유형별·매입 규모별 통계 다시 계산 → 바뀌면 main에 커밋 (대시보드가 바로 반영)
+  # 몇 시간 밀려도 상관없어서 GitHub schedule 씀. 토 KST 10:00
+  schedule:
+    - cron: "0 1 * * 6"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  stats:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      TZ: Asia/Seoul
+      DART_API_KEY: ${{ secrets.DART_API_KEY }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      KIS_APP_KEY: ${{ secrets.KIS_APP_KEY }}
+      KIS_APP_SECRET: ${{ secrets.KIS_APP_SECRET }}
+      KIS_ACCOUNT: ${{ secrets.KIS_ACCOUNT }}
+    steps:
+      - uses: actions/checkout@v5
+      # 주가는 매번 전부 다시 받음 (~7분). 상장주식수만 지난주 것 이어 씀 (KIS 조회가 1초에 1건이라 느림)
+      # DART 상세는 회사별 캐시라 새 공시가 안 들어감 → 매번 새로
+      - uses: actions/cache@v4
+        with:
+          path: data/shares.json
+          key: stats-${{ github.run_id }}
+          restore-keys: stats-
+      - run: python3 prices.py
+      - run: python3 analyze.py
+      - run: python3 buyback.py
+      - name: 바뀐 통계 커밋
+        run: |
+          git add data/event_stats.csv data/buyback_stats.csv
+          git diff --cached --quiet && exit 0
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore: 공시 유형별 통계 주간 갱신"
+          git push

@@ -7,6 +7,7 @@ DART 상세(tsstkAqDecsn)와 상장주식수(KIS 현재가 조회)는 data/에 �
 """
 import csv
 import json
+from datetime import date
 
 import analyze
 import bot
@@ -33,7 +34,7 @@ def cached(path, keys, fetch):
 
 
 def dart_detail(corp_code):
-    return trader.dart_buyback(corp_code, "20231101", "20261130")
+    return trader.dart_buyback(corp_code, "20231101", date.today().strftime("%Y%m%d"))
 
 
 def listed_shares(code):
