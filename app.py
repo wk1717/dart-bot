@@ -261,8 +261,11 @@ with tab4:
 with tab5:
     mode = st.radio("계좌", ["mock", "real"], format_func=lambda m: trader._CONF[m]["label"], horizontal=True,
                     label_visibility="collapsed")
-    st.markdown(f"**대상** 전 거래일 {trader.CATEGORY} 공시 · 매입 비율 {trader.MIN_RATIO:.0%} 이상, 큰 순  \n"
-                f"**매수** 09:00 시초가 · 종목당 {trader._CONF[mode]['budget'] // 10_000:,}만원 · 최대 {trader.MAX_HOLD}종목  \n"
+    conf = trader._CONF[mode]
+    each = f"{conf['budget'] // 10_000:,}만원" if conf["budget"] >= 1 else f"총자산의 {conf['budget']:.0%}"
+    bonus = f" + 무상증자(자리 남을 때, {trader.BONUS_HOLD}거래일째 또는 권리락 전 매도)" if conf["bonus"] else ""
+    st.markdown(f"**대상** 전 거래일 {trader.CATEGORY} 공시 · 매입 비율 {trader.MIN_RATIO:.0%} 이상, 큰 순{bonus}  \n"
+                f"**매수** 09:00 시초가 · 종목당 {each} · 최대 {trader.MAX_HOLD}종목  \n"
                 f"**매도** 매수일 포함 {trader.HOLD_DAYS}거래일째 종가")
 
     @st.fragment(run_every="10s")
