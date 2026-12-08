@@ -4,6 +4,7 @@ import json
 import os
 import tempfile
 import unittest
+import urllib.error
 import urllib.parse
 from datetime import date, datetime
 from pathlib import Path
@@ -84,6 +85,26 @@ class SupabaseUrlTest(unittest.TestCase):
 
 
 @mock.patch.dict(os.environ, ENV)
+class HttpRetryTest(unittest.TestCase):
+    def test_get_retries_once_and_names_host(self):
+        ok = mock.MagicMock()
+        ok.__enter__.return_value = io.BytesIO(b'{"status": "000"}')
+        slow = urllib.error.URLError("timed out")
+        with mock.patch("time.sleep"), mock.patch("urllib.request.urlopen", side_effect=[slow, ok]) as u:
+            self.assertEqual(bot.http_json("https://opendart.fss.or.kr/api/list.json?crtfc_key=k"), {"status": "000"})
+        self.assertEqual(u.call_count, 2)
+        with mock.patch("time.sleep"), mock.patch("urllib.request.urlopen", side_effect=[slow, slow]), \
+             self.assertRaisesRegex(RuntimeError, "^opendart.fss.or.kr: ") as cm:
+            bot.http_json("https://opendart.fss.or.kr/api/list.json?crtfc_key=k")
+        self.assertNotIn("crtfc_key", str(cm.exception))
+
+    def test_post_not_retried(self):
+        with mock.patch("time.sleep"), mock.patch("urllib.request.urlopen", side_effect=TimeoutError("x")) as u, \
+             self.assertRaisesRegex(RuntimeError, "^api.telegram.org: "):
+            bot.http_json("https://api.telegram.org/botT/sendMessage", {"text": "hi"})
+        self.assertEqual(u.call_count, 1)  # 알림이 두 번 가면 안 됨
+
+
 class CollectTest(unittest.TestCase):
     def setUp(self):
         self.sb = FakeSB()
@@ -124,6 +145,12 @@ class CollectTest(unittest.TestCase):
             self.assertTrue(bot.alert_error("E", now=1000 + 3600))
             self.assertTrue(bot.alert_error("다른 에러", now=1000 + 3601))
         self.assertEqual(send.call_count, 3)
+
+    def test_alert_title(self):
+        with mock.patch("bot.sb", return_value=[]), mock.patch("bot.send_telegram") as send:
+            bot.alert_error("E", now=1000)
+            bot.alert_error("F", now=1000, title="실전 매수 실패")
+        self.assertEqual([c.args[0] for c in send.call_args_list], ["❌ dart-bot 수집 실패\nE", "❌ 실전 매수 실패\nF"])
 
     def test_alert_still_sent_when_supabase_down(self):
         with mock.patch("bot.sb", side_effect=RuntimeError("Supabase 503")), \
@@ -450,11 +477,12 @@ class TraderLedgerTest(unittest.TestCase):
         self.assertIn("건너뜀 에이: 장부에 없는데 계좌에 있음", text)
 
     def test_buy_capped_by_cash(self):
-        _, order, text = self.run_buy(lambda *a: "77", cap=7)  # 10만원 ÷ 1만원 = 10주인데 시장가로는 7주까지
+        _, order, text = self.run_buy(lambda *a: "77", cap=7)  # 100만원 ÷ 1만원 = 100주인데 시장가로는 7주까지
         order.assert_called_once_with("buy", "A", 7)
+        self.assertIn("7주, 매입 비율 5.00% ⚠️ 현금 부족, 100주 중", text)
         _, order, text = self.run_buy(lambda *a: "77", cap=0)
         order.assert_not_called()
-        self.assertIn("건너뜀 에이: 현금 부족", text)
+        self.assertIn("건너뜀 에이: 현금 부족 (100주 사려 했음)", text)
 
     def test_reconcile(self):
         book = [{"stock_code": "A", "corp_name": "에이", "qty": 10}, {"stock_code": "B", "corp_name": "비", "qty": 5}]
@@ -549,6 +577,16 @@ class BonusTest(unittest.TestCase):
 
         self.assertFalse(run("20261120", "20261215"))  # 3일째지만 무상증자라 안 팖
         self.assertTrue(run("20261120", "20261125"))   # 권리락(24일) 전 거래일 근처 → 팖
+
+
+class BudgetTest(unittest.TestCase):
+    def test_fraction_of_total_assets(self):
+        with mock.patch.object(trader, "BUDGET", 0.33), \
+             mock.patch("trader.balance", return_value={"output2": [{"tot_evlu_amt": "516778"}]}):
+            self.assertEqual(trader.budget(), 170536)
+        with mock.patch.object(trader, "BUDGET", 1_000_000), mock.patch("trader.balance") as b:
+            self.assertEqual(trader.budget(), 1_000_000)
+        b.assert_not_called()  # 고정 금액이면 잔고 조회 안 함
 
 
 class TraderModeTest(unittest.TestCase):
