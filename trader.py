@@ -32,7 +32,7 @@ _CONF = {
              "budget": 1_000_000, "account_id": 1, "token": "kis_token.json", "bonus": True,
              "tr": {"balance": "VTTC8434R", "buy": "VTTC0012U", "sell": "VTTC0011U", "fill": "VTTC8001R", "psbl": "VTTC8908R"}},
     "real": {"base": "https://openapi.koreainvestment.com:9443", "env": "KIS_REAL_", "label": "실전",
-             "budget": 100_000, "account_id": 2, "token": "kis_token_real.json", "bonus": False,
+             "budget": 0.33, "account_id": 2, "token": "kis_token_real.json", "bonus": False,
              "tr": {"balance": "TTTC8434R", "buy": "TTTC0012U", "sell": "TTTC0011U", "fill": "TTTC0081R", "psbl": "TTTC8908R"}},
 }
 if MODE not in _CONF:
@@ -42,7 +42,7 @@ BASE = CONF["base"]
 TOKEN_PATH = bot.ROOT / "data" / CONF["token"]  # 모의 토큰을 실전 서버에 보내지 않게 따로
 TR = CONF["tr"]
 CATEGORY = "자사주취득"
-BUDGET = CONF["budget"]  # 종목당. 실전은 작게 시작
+BUDGET = CONF["budget"]  # 종목당. 1보다 작으면 총자산(현금+주식) 비율 → 번 만큼 같이 커짐
 MAX_HOLD = 10
 HOLD_DAYS = 3        # 산 날 포함
 BONUS_HOLD = 8       # 무상증자
@@ -195,6 +195,12 @@ def holdings():
     return {r["pdno"]: int(r["hldg_qty"]) for r in balance()["output1"] if int(r["hldg_qty"]) > 0}
 
 
+def budget():
+    if BUDGET >= 1:
+        return BUDGET
+    return int(int(balance()["output2"][0]["tot_evlu_amt"]) * BUDGET)
+
+
 def save_cash():
     """화면용 계좌 잔고. 예수금은 D+2 기준 (결제 전 매매까지 반영)"""
     o = balance()["output2"][0]
@@ -274,7 +280,7 @@ def fill_buy_prices():
             if b:
                 bot.sb("PATCH", book(f"rcept_no=eq.{t['rcept_no']}"), {"qty": b[0], "buy_price": b[1]})
         except Exception as e:  # 화면용이라 실패해도 정산·잔고 저장은 계속
-            bot.alert_error(f"trader {MODE} 매수가 채우기 {t['corp_name']}: {type(e).__name__}: {e}")
+            bot.alert_error(f"매수가 채우기 {t['corp_name']}: {type(e).__name__}: {e}", title=f"{CONF['label']} 매수가 기록 실패")
 
 
 def buy(today=None):
@@ -316,21 +322,23 @@ def buy(today=None):
         else:
             ranked.append((qty / shares, px, r))
     ranked.sort(key=lambda x: -x[0])  # 크게 사는 것부터
+    each = budget() if ranked else 0  # 하루 한 번 정함. 앞 종목 사고 나면 총자산은 그대로라 같은 금액
     for ratio, px, r in ranked[:max(0, MAX_HOLD - len(open_))]:
-        qty = BUDGET // px
+        qty = each // px
         if qty == 0:
-            lines.append(f"건너뜀 {r['corp_name']}: 1주가 {BUDGET:,}원 넘음")
+            lines.append(f"건너뜀 {r['corp_name']}: 1주가 {each:,}원 넘음")
             continue
         if r["stock_code"] in in_account:
             lines.append(f"건너뜀 {r['corp_name']}: 장부에 없는데 계좌에 있음")
             continue
+        want = qty
         try:
             qty = min(qty, max_buy_qty(r["stock_code"]))  # 현금이 모자라면 살 수 있는 만큼만
         except Exception as e:
             lines.append(f"실패 {r['corp_name']}: 매수가능 조회 {e}")
             continue
         if qty == 0:
-            lines.append(f"건너뜀 {r['corp_name']}: 현금 부족")
+            lines.append(f"건너뜀 {r['corp_name']}: 현금 부족 ({want}주 사려 했음)")
             continue
         # 장부에 먼저 쓰고 주문 → 주문 뒤 장부 쓰기가 실패해도 09:05 재실행이 같은 주문을 또 내지 않음
         key = book(f"rcept_no=eq.{r['rcept_no']}")
@@ -350,7 +358,8 @@ def buy(today=None):
             lines.append(f"확인 필요 {r['corp_name']}: 주문 결과 모름 ({e})")
             continue
         bot.sb("PATCH", key, {"buy_odno": odno})
-        lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"매입 비율 {ratio:.2%}" if ratio else "무상증자"))
+        lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"매입 비율 {ratio:.2%}" if ratio else "무상증자")
+                     + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else ""))
     report("매수", lines)
     fill_buy_prices()
     save_cash()
@@ -446,5 +455,6 @@ if __name__ == "__main__":
     try:
         run()
     except Exception as e:
-        bot.alert_error(f"trader {MODE} {cmd[0]}: {type(e).__name__}: {e}")
+        name = {"buy": "매수", "sell": "매도", "settle": "정산", "reconcile": "대사"}[cmd[0]]
+        bot.alert_error(f"trader {MODE} {cmd[0]}: {type(e).__name__}: {e}", title=f"{CONF['label']} {name} 실패")
         sys.exit(f"실패: {type(e).__name__}: {e}")
