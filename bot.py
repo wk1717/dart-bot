@@ -58,8 +58,19 @@ def check_env():
 
 def http_json(url, data=None):
     body = urllib.parse.urlencode(data).encode() if data else None
-    with urllib.request.urlopen(url, body, timeout=20) as r:
-        return json.load(r)
+    host = urllib.parse.urlsplit(url).hostname  # 에러에 어느 서버인지만 남김 (URL엔 키가 들어 있음)
+    for retry in (True, False):
+        try:
+            with urllib.request.urlopen(url, body, timeout=20) as r:
+                return json.load(r)
+        except urllib.error.HTTPError:
+            raise
+        except (urllib.error.URLError, TimeoutError) as e:
+            # DART가 가끔 연결을 늦게 받음. 조회만 한 번 더, 전송(POST)은 두 번 갈 수 있어서 안 함
+            if retry and body is None:
+                time.sleep(3)
+                continue
+            raise RuntimeError(f"{host}: {e}") from e
 
 
 def sb(method, path, body=None, prefer=None, count=False):
@@ -79,6 +90,8 @@ def sb(method, path, body=None, prefer=None, count=False):
             raw = r.read()
     except urllib.error.HTTPError as e:
         raise RuntimeError(f"Supabase {e.code} {path.split('?')[0]}: {e.read()[:300].decode(errors='replace')}")
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise RuntimeError(f"Supabase {path.split('?')[0]}: {e}") from e
     return json.loads(raw) if raw else None
 
 
@@ -130,7 +143,7 @@ def send_telegram(text):
         raise RuntimeError(f"텔레그램 전송 실패: {res}")
 
 
-def alert_error(error, now=None):
+def alert_error(error, now=None, title="dart-bot 수집 실패"):
     now = now or time.time()
     key = hashlib.sha1(error.encode()).hexdigest()
     try:
@@ -140,7 +153,7 @@ def alert_error(error, now=None):
     if rows and now - rows[0]["sent_at"] < ERROR_ALERT_INTERVAL:
         return False
     try:
-        send_telegram(f"❌ dart-bot 수집 실패\n{error}")
+        send_telegram(f"❌ {title}\n{error}")
     except Exception as e:  # 텔레그램도 죽었으면 로그만
         print(f"에러 알림 전송 실패: {e}", file=sys.stderr)
         return False
