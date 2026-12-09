@@ -4,6 +4,9 @@
 python3 trader.py buy    08:40 실행. 전 거래일 자사주취득 공시 종목을 시장가 매수 → 09:00 시가 체결
                          09:05에 한 번 더 실행. 08:40 주문이 거절된 것만 다시 삼 (산 건 trades에 있어서 건너뜀)
                          끝에 체결된 매수가를 buy_price에, 계좌 잔고를 account에 저장 (화면용)
+python3 trader.py evening 16:30·17:30 실행. 그날 공시 종목을 시간외 단일가(16:00~18:00, 10분마다 체결)로 매수
+                         상한(종가 +10%)으로 내서 체결가로 삼. 18:00까지 하나도 안 체결된 건 다음 날 08:40 매수가 지우고 평소대로 삼
+                         이렇게 산 건 아침에 산 것과 같은 날 팖 (하루 더 들고 있음)
 python3 trader.py sell   15:20 실행. 산 날 포함 3거래일째인 종목을 시장가 매도 → 종가 체결
 python3 trader.py settle 15:40 실행. 매도 체결가로 수익률 계산해서 알림 (15:20엔 아직 체결 전)
                          끝에 장부(trades)와 KIS 잔고를 맞춰보고 어긋나면 알림 (reconcile만 따로도 됨)
@@ -127,12 +130,19 @@ def quote(code):
     return int(res["output"]["stck_prpr"]), int(res["output"]["lstn_stcn"])
 
 
-def max_buy_qty(code):
-    """시장가로 지금 살 수 있는 최대 주 수. 시장가는 상한가(+30%) 기준으로 증거금을 잡아서 10만원어치보다 적게 나옴"""
+def max_buy_qty(code, price=0):
+    """지금 살 수 있는 최대 주 수. 시장가(price 0)는 상한가(+30%) 기준으로 증거금을 잡아서 10만원어치보다 적게 나옴"""
     res = kis("GET", "/uapi/domestic-stock/v1/trading/inquire-psbl-order", TR["psbl"],
-              {**account(), "PDNO": code, "ORD_UNPR": "0", "ORD_DVSN": "01",
+              {**account(), "PDNO": code, "ORD_UNPR": str(price), "ORD_DVSN": "00" if price else "01",
                "CMA_EVLU_AMT_ICLD_YN": "N", "OVRS_ICLD_YN": "N"})
     return int(res["output"]["max_buy_qty"])
+
+
+def evening_limit(code):
+    """시간외 단일가로 낼 수 있는 가장 높은 값 (종가 +10%, 그날 상한가 안 넘음). 16:00 전엔 0"""
+    res = kis("GET", "/uapi/domestic-stock/v1/quotations/inquire-overtime-price", "FHPST02300000",
+              {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
+    return int(res["output"]["ovtm_untp_mxpr"])
 
 
 def dart_buyback(corp_code, bgn, end):
@@ -208,10 +218,11 @@ def save_cash():
                                "updated_at": f"{datetime.now():%Y-%m-%d %H:%M}"}, "resolution=merge-duplicates")
 
 
-def order(side, code, qty):
+def order(side, code, qty, dvsn="01", price=0):
+    """dvsn 01 = 시장가, 07 = 시간외 단일가 (price까지 삼)"""
     tr_id = TR[side]
     res = kis("POST", "/uapi/domestic-stock/v1/trading/order-cash", tr_id, body={
-        **account(), "PDNO": code, "ORD_DVSN": "01", "ORD_QTY": str(qty), "ORD_UNPR": "0"})  # 01 = 시장가
+        **account(), "PDNO": code, "ORD_DVSN": dvsn, "ORD_QTY": str(qty), "ORD_UNPR": str(price)})
     return res["output"]["ODNO"]
 
 
@@ -245,6 +256,28 @@ def pick_signals(rows, days, done, held):
         seen.add(r["stock_code"])
         out.append(r)
     return out
+
+
+def is_evening(t):
+    """공시 당일 시간외에 산 거래 (접수번호 앞 8자리 = 공시일)"""
+    return t["rcept_no"][:8] == t["buy_date"]
+
+
+def drop_unfilled_evening(prev):
+    """전 거래일 시간외 주문 중 하나도 안 체결된 건 장부에서 지움 → 오늘 아침에 평소대로 삼"""
+    lines = []
+    for t in bot.sb("GET", book(f"select=rcept_no,stock_code,corp_name,buy_date&buy_date=eq.{prev}&sell_date=is.null")):
+        if not is_evening(t):
+            continue
+        try:
+            if fill(t["stock_code"], "buy", prev):
+                continue
+        except Exception as e:  # 모르면 남겨둠 (두 번 사는 것보다 놓치는 게 나음)
+            lines.append(f"확인 필요 {t['corp_name']}: 시간외 체결 조회 {e}")
+            continue
+        bot.sb("DELETE", book(f"rcept_no=eq.{t['rcept_no']}"))
+        lines.append(f"다시 삼 {t['corp_name']}: 어제 시간외 미체결")
+    return lines
 
 
 def due_to_sell(buy_date, days, hold=HOLD_DAYS):
@@ -283,10 +316,14 @@ def fill_buy_prices():
             bot.alert_error(f"매수가 채우기 {t['corp_name']}: {type(e).__name__}: {e}", title=f"{CONF['label']} 매수가 기록 실패")
 
 
-def buy(today=None):
+def buy(today=None, evening=False):
     check_env()
     today = today or date.today().strftime("%Y%m%d")
     days = trading_days(today)
+    # 저녁엔 오늘 공시, 아침엔 전 거래일 공시
+    lines = [] if evening else drop_unfilled_evening(days[-1])
+    if evening:
+        days = days + [today]
     cats = f"in.({CATEGORY},무상증자)" if CONF["bonus"] else f"eq.{CATEGORY}"
     rows = bot.sb("GET", f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm,category"
                          f"&category={cats}&rcept_dt=gt.{days[-2]}&corp_cls=in.({','.join(bot.LISTED)})")
@@ -295,7 +332,7 @@ def buy(today=None):
     open_ = [t for t in trades if not t["sell_date"]]
     signals = pick_signals(rows, days, {t["rcept_no"] for t in trades}, {t["stock_code"] for t in open_})
     in_account = holdings()  # 장부엔 없는데 계좌에 있는 종목은 안 삼 (장부 쓰기가 실패했던 경우 등)
-    lines, ranked = [], []
+    ranked = []
     for r in signals:
         if r["category"] != CATEGORY:  # 무상증자: 자리는 자사주 다음 (비율 0)
             try:
@@ -324,6 +361,15 @@ def buy(today=None):
     ranked.sort(key=lambda x: -x[0])  # 크게 사는 것부터
     each = budget() if ranked else 0  # 하루 한 번 정함. 앞 종목 사고 나면 총자산은 그대로라 같은 금액
     for ratio, px, r in ranked[:max(0, MAX_HOLD - len(open_))]:
+        if evening:
+            try:
+                px = evening_limit(r["stock_code"])
+            except Exception as e:
+                lines.append(f"실패 {r['corp_name']}: 시간외 시세 {e}")
+                continue
+            if not px:
+                lines.append(f"건너뜀 {r['corp_name']}: 시간외 상한가 없음")
+                continue
         qty = each // px
         if qty == 0:
             lines.append(f"건너뜀 {r['corp_name']}: 1주가 {each:,}원 넘음")
@@ -333,7 +379,7 @@ def buy(today=None):
             continue
         want = qty
         try:
-            qty = min(qty, max_buy_qty(r["stock_code"]))  # 현금이 모자라면 살 수 있는 만큼만
+            qty = min(qty, max_buy_qty(r["stock_code"], px if evening else 0))  # 현금이 모자라면 살 수 있는 만큼만
         except Exception as e:
             lines.append(f"실패 {r['corp_name']}: 매수가능 조회 {e}")
             continue
@@ -349,7 +395,7 @@ def buy(today=None):
             lines.append(f"실패 {r['corp_name']}: 장부 쓰기 {e}")
             continue
         try:
-            odno = order("buy", r["stock_code"], qty)
+            odno = order("buy", r["stock_code"], qty, "07", px) if evening else order("buy", r["stock_code"], qty)
         except Rejected as e:  # 확실히 안 나감 → 지움. 휴장일이면 다음 거래일에 다시 시도
             bot.sb("DELETE", key)
             lines.append(f"실패 {r['corp_name']}: {e}")
@@ -360,7 +406,7 @@ def buy(today=None):
         bot.sb("PATCH", key, {"buy_odno": odno})
         lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"매입 비율 {ratio:.2%}" if ratio else "무상증자")
                      + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else ""))
-    report("매수", lines)
+    report("시간외 매수" if evening else "매수", lines)
     fill_buy_prices()
     save_cash()
 
@@ -381,9 +427,9 @@ def sell(today=None):
                 base = same_filing(dart_bonus(r["corp_code"], t["rcept_no"][:8], t["rcept_no"][:8]), t["rcept_no"])
             except Exception:
                 base = None  # 기준일 모르면 권리락 넘기지 않게 바로 팖
-            due = not base or ex_rights_soon(today, base) or due_to_sell(t["buy_date"], days, BONUS_HOLD)
+            due = not base or ex_rights_soon(today, base) or due_to_sell(t["buy_date"], days, BONUS_HOLD + is_evening(t))
         else:
-            due = due_to_sell(t["buy_date"], days)
+            due = due_to_sell(t["buy_date"], days, HOLD_DAYS + is_evening(t))
         if not due:
             continue
         qty = held.get(t["stock_code"], 0)  # 부분 체결도 있으니 실제 잔고 기준
@@ -441,7 +487,7 @@ def reconcile():
 
 
 def report(kind, lines):
-    text = f"{ {'매수': '📈', '매도': '📉', '대사 불일치': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
+    text = f"{ {'매수': '📈', '시간외 매수': '🌙', '매도': '📉', '대사 불일치': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
     print(text)
     if lines:
         bot.send_telegram(text)
@@ -449,12 +495,12 @@ def report(kind, lines):
 
 if __name__ == "__main__":
     cmd = sys.argv[1:2]
-    run = {"buy": buy, "sell": sell, "settle": settle, "reconcile": reconcile}.get(cmd[0] if cmd else "")
+    run = {"buy": buy, "evening": lambda: buy(evening=True), "sell": sell, "settle": settle, "reconcile": reconcile}.get(cmd[0] if cmd else "")
     if not run:
         sys.exit(__doc__)
     try:
         run()
     except Exception as e:
-        name = {"buy": "매수", "sell": "매도", "settle": "정산", "reconcile": "대사"}[cmd[0]]
+        name = {"buy": "매수", "evening": "시간외 매수", "sell": "매도", "settle": "정산", "reconcile": "대사"}[cmd[0]]
         bot.alert_error(f"trader {MODE} {cmd[0]}: {type(e).__name__}: {e}", title=f"{CONF['label']} {name} 실패")
         sys.exit(f"실패: {type(e).__name__}: {e}")
