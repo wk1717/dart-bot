@@ -138,11 +138,22 @@ def max_buy_qty(code, price=0):
     return int(res["output"]["max_buy_qty"])
 
 
-def evening_limit(code):
-    """시간외 단일가로 낼 수 있는 가장 높은 값 (종가 +10%, 그날 상한가 안 넘음). 16:00 전엔 0"""
-    res = kis("GET", "/uapi/domestic-stock/v1/quotations/inquire-overtime-price", "FHPST02300000",
-              {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})
-    return int(res["output"]["ovtm_untp_mxpr"])
+TICKS = [(2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50), (200_000, 100), (500_000, 500)]  # 그 밖은 1,000원
+
+
+def evening_limit(code, today):
+    """시간외 단일가로 낼 수 있는 가장 높은 값: 오늘 KRX 종가 +10%, 그날 상한가 안 넘게, 호가단위로 내림
+    KIS 시간외 현재가 API(FHPST02300000)는 16시 넘어도 상한가가 0으로 옴
+    현재가(stck_prpr)는 장 마감 뒤에도 NXT 거래로 바뀌어서 일별 시세의 종가를 씀. 오늘 시세가 없으면 0"""
+    day = kis("GET", "/uapi/domestic-stock/v1/quotations/inquire-daily-price", "FHKST01010400",
+              {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code, "FID_PERIOD_DIV_CODE": "D", "FID_ORG_ADJ_PRC": "1"})["output"][0]
+    if day["stck_bsop_date"] != today:
+        return 0
+    upper = kis("GET", "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
+                {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})["output"]["stck_mxpr"]
+    px = min(int(day["stck_clpr"]) * 11 // 10, int(upper))
+    tick = next((t for limit, t in TICKS if px < limit), 1_000)
+    return px // tick * tick
 
 
 def dart_buyback(corp_code, bgn, end):
@@ -363,7 +374,7 @@ def buy(today=None, evening=False):
     for ratio, px, r in ranked[:max(0, MAX_HOLD - len(open_))]:
         if evening:
             try:
-                px = evening_limit(r["stock_code"])
+                px = evening_limit(r["stock_code"], today)
             except Exception as e:
                 lines.append(f"실패 {r['corp_name']}: 시간외 시세 {e}")
                 continue
