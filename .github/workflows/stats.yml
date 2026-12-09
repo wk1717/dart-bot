@@ -13,7 +13,7 @@ permissions:
 jobs:
   stats:
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 60  # 임원 보고 회사별 DART 조회가 붙어서 늘림
     env:
       TZ: Asia/Seoul
       DART_API_KEY: ${{ secrets.DART_API_KEY }}
