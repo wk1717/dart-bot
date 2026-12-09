@@ -50,6 +50,7 @@ MAX_HOLD = 10
 HOLD_DAYS = 3        # 산 날 포함
 BONUS_HOLD = 8       # 무상증자
 MIN_RATIO = 0.01     # 매입 비율 하한
+LAST_CASH = 100_000  # 현금이 이보다 적으면 남은 걸 다 씀 (시장가 대신 지정가로)
 ENV_KEYS = [CONF["env"] + k for k in ("APP_KEY", "APP_SECRET", "ACCOUNT")]
 
 
@@ -131,11 +132,12 @@ def quote(code):
 
 
 def max_buy_qty(code, price=0):
-    """지금 살 수 있는 최대 주 수. 시장가(price 0)는 상한가(+30%) 기준으로 증거금을 잡아서 10만원어치보다 적게 나옴"""
+    """(미수 없이 살 수 있는 주 수, 그 금액). 시장가(price 0)는 상한가(+30%) 기준으로 계산해서 현금보다 적게 나옴
+    max_buy_qty는 미수(증거금)까지 쳐서 모의에선 현금의 5배가 나옴 → nrcvb(미수 없는) 값을 씀"""
     res = kis("GET", "/uapi/domestic-stock/v1/trading/inquire-psbl-order", TR["psbl"],
               {**account(), "PDNO": code, "ORD_UNPR": str(price), "ORD_DVSN": "00" if price else "01",
                "CMA_EVLU_AMT_ICLD_YN": "N", "OVRS_ICLD_YN": "N"})
-    return int(res["output"]["max_buy_qty"])
+    return int(res["output"]["nrcvb_buy_qty"]), int(res["output"]["nrcvb_buy_amt"])
 
 
 TICKS = [(2_000, 1), (5_000, 5), (20_000, 10), (50_000, 50), (200_000, 100), (500_000, 500)]  # 그 밖은 1,000원
@@ -151,7 +153,11 @@ def evening_limit(code, today):
         return 0
     upper = kis("GET", "/uapi/domestic-stock/v1/quotations/inquire-price", "FHKST01010100",
                 {"FID_COND_MRKT_DIV_CODE": "J", "FID_INPUT_ISCD": code})["output"]["stck_mxpr"]
-    px = min(int(day["stck_clpr"]) * 11 // 10, int(upper))
+    return tick_floor(min(int(day["stck_clpr"]) * 11 // 10, int(upper)))
+
+
+def tick_floor(px):
+    """호가단위로 내림"""
     tick = next((t for limit, t in TICKS if px < limit), 1_000)
     return px // tick * tick
 
@@ -389,8 +395,15 @@ def buy(today=None, evening=False):
             lines.append(f"건너뜀 {r['corp_name']}: 장부에 없는데 계좌에 있음")
             continue
         want = qty
+        dvsn, price = ("07", px) if evening else ("01", 0)
         try:
-            qty = min(qty, max_buy_qty(r["stock_code"], px if evening else 0))  # 현금이 모자라면 살 수 있는 만큼만
+            cap, cash = max_buy_qty(r["stock_code"], price)
+            if not evening and cash < LAST_CASH:
+                # 자투리 현금: 시장가는 +30% 증거금이라 20%가 놂 → 시세 +10% 지정가로 다 씀
+                # 시가가 전일 종가 +10%를 넘는 건 7% (자사주·무상증자 600건) → 그땐 장중에 내려오면 체결
+                dvsn, price = "00", tick_floor(px * 11 // 10)
+                cap, _ = max_buy_qty(r["stock_code"], price)
+            qty = min(qty, cap)  # 현금이 모자라면 살 수 있는 만큼만
         except Exception as e:
             lines.append(f"실패 {r['corp_name']}: 매수가능 조회 {e}")
             continue
@@ -406,7 +419,7 @@ def buy(today=None, evening=False):
             lines.append(f"실패 {r['corp_name']}: 장부 쓰기 {e}")
             continue
         try:
-            odno = order("buy", r["stock_code"], qty, "07", px) if evening else order("buy", r["stock_code"], qty)
+            odno = order("buy", r["stock_code"], qty, dvsn, price)
         except Rejected as e:  # 확실히 안 나감 → 지움. 휴장일이면 다음 거래일에 다시 시도
             bot.sb("DELETE", key)
             lines.append(f"실패 {r['corp_name']}: {e}")
@@ -416,7 +429,8 @@ def buy(today=None, evening=False):
             continue
         bot.sb("PATCH", key, {"buy_odno": odno})
         lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"매입 비율 {ratio:.2%}" if ratio else "무상증자")
-                     + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else ""))
+                     + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else "")
+                     + (f", 남은 현금 다 씀 (지정가 {price:,}원)" if dvsn == "00" else ""))
     report("시간외 매수" if evening else "매수", lines)
     fill_buy_prices()
     save_cash()
