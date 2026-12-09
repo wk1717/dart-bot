@@ -476,6 +476,16 @@ class TraderLedgerTest(unittest.TestCase):
         cap.assert_called_once_with("A", 11000)
         self.assertIn("시간외 매수", send.call_args.args[0])
 
+    def test_evening_limit_rounds_down_to_tick(self):
+        for close, upper, want in [(182200, 243000, 200000),  # 200,420 → 500원 단위
+                                   (19500, 25000, 21450),     # 21,450 → 50원 단위
+                                   (10000, 10500, 10500)]:    # 그날 상한가가 더 낮음
+            res = [{"output": [{"stck_bsop_date": "20261118", "stck_clpr": str(close)}]}, {"output": {"stck_mxpr": str(upper)}}]
+            with mock.patch("trader.kis", side_effect=res):
+                self.assertEqual(trader.evening_limit("A", "20261118"), want)
+        with mock.patch("trader.kis", return_value={"output": [{"stck_bsop_date": "20261117", "stck_clpr": "1"}]}):
+            self.assertEqual(trader.evening_limit("A", "20261118"), 0)  # 오늘 시세 없음 (휴장)
+
     def test_unfilled_evening_order_rebought_next_morning(self):
         trades = [{"rcept_no": "20261117000001", "stock_code": "A", "corp_name": "에이", "buy_date": "20261117"},
                   {"rcept_no": "20261117000002", "stock_code": "B", "corp_name": "비", "buy_date": "20261117"},
