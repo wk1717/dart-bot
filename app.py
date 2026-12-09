@@ -1,4 +1,3 @@
-import ast
 import html
 import time
 import urllib.parse
@@ -203,7 +202,6 @@ with tab1:
                       for n, p in zip(view["표본"], view["p값"])]
         view = view.sort_values("평균")
         used = int(view["표본"].sum())
-        dropped = sum(sum(ast.literal_eval(d).values()) for d in stats["dropped"])
         st.markdown(f'<div style="opacity:.6;font-size:.9rem">공시 {used:,}건 · {h}거래일 초과수익률</div>',
                     unsafe_allow_html=True)
 
@@ -220,7 +218,6 @@ with tab1:
         table["표본"] = [f'{n:,}<span style="opacity:.5;margin-left:6px">{n / used:.0%}</span>'
                        for n in view.sort_values("평균", ascending=False)["표본"]]
         show(table, right=STAT_NUM)
-        st.caption(f"공시 다음 날 시가에 샀을 때 같은 기간 지수보다 더 오른 만큼 · 거래정지 등 {dropped:,}건 제외")
 
 with tab4:
     bb = load_stats("buyback_stats.csv")
