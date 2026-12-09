@@ -69,6 +69,8 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(bot.classify("주요사항보고서(타법인주식및출자증권양수결정)"), "타법인 취득")
         self.assertIsNone(bot.classify("타법인주식및출자증권처분결정"))
         self.assertIsNone(bot.classify("현금ㆍ현물배당을위한주주명부폐쇄(기준일)결정"))
+        self.assertEqual(bot.classify("자기주식취득신탁계약체결결정"), "자사주신탁")
+        self.assertIsNone(bot.classify("자기주식취득신탁계약해지결정"))
 
 
 class SupabaseUrlTest(unittest.TestCase):
