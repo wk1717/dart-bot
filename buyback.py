@@ -6,7 +6,6 @@ python3 buyback.py
 DART 상세(tsstkAqDecsn)와 상장주식수(KIS 현재가 조회)는 data/에 캐시
 """
 import csv
-import json
 from datetime import date
 
 import analyze
@@ -17,20 +16,6 @@ DETAIL_PATH = bot.ROOT / "data" / "buyback_detail.json"
 SHARES_PATH = bot.ROOT / "data" / "shares.json"
 STATS_PATH = bot.ROOT / "data" / "buyback_stats.csv"  # app.py에서 읽음
 H = 3  # 봇이 3거래일 들고 있음
-
-
-def cached(path, keys, fetch):
-    data = json.loads(path.read_text()) if path.exists() else {}
-    for n, k in enumerate(k for k in keys if k not in data):
-        try:
-            data[k] = fetch(k)
-        except Exception as e:
-            print(f"건너뜀 {k}: {e}")
-            data[k] = None
-        if n % 50 == 49:
-            path.write_text(json.dumps(data))  # 끊겨도 이어서
-    path.write_text(json.dumps(data))
-    return data
 
 
 def dart_detail(corp_code):
@@ -54,8 +39,8 @@ def main():
             break
         corp.update((r["rcept_no"], r["corp_code"]) for r in page)
         offset += 1000
-    detail = cached(DETAIL_PATH, sorted({corp[e["rcept_no"]] for e in events}), dart_detail)
-    shares = cached(SHARES_PATH, sorted({e["stock_code"] for e in events}), listed_shares)
+    detail = analyze.cached(DETAIL_PATH, sorted({corp[e["rcept_no"]] for e in events}), dart_detail)
+    shares = analyze.cached(SHARES_PATH, sorted({e["stock_code"] for e in events}), listed_shares)
 
     index = {cls: {d: (o, c) for d, o, c in analyze.load_prices(s)} for cls, s in [("Y", "KOSPI"), ("K", "KOSDAQ")]}
     rows, missing = [], 0

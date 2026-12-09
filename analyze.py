@@ -8,9 +8,12 @@ python3 analyze.py
 결과는 data/event_stats.csv
 """
 import csv
+import json
 import math
 import statistics
 from collections import Counter, defaultdict
+import os
+import urllib.parse
 from datetime import datetime
 
 import bot
@@ -20,6 +23,8 @@ HORIZONS = [1, 3, 5]
 MAX_GAP_DAYS = 7      # 공시 후 첫 거래일이 이보다 늦으면 거래정지로 보고 제외
 DELIST_CHECK = 60     # 상장폐지 공시 후 이 거래일 넘게 계속 거래되면 이전상장으로 보고 제외
 MIN_SAMPLE = 30
+INSIDER = "임원·주요주주"
+INSIDER_PATH = bot.ROOT / "data" / "insider_detail.json"
 
 
 def load_prices(symbol):
@@ -34,7 +39,7 @@ def load_prices(symbol):
 def load_events():
     rows, offset = [], 0
     while True:
-        page = bot.sb("GET", "disclosures?select=rcept_no,rcept_dt,stock_code,corp_cls,report_nm,category"
+        page = bot.sb("GET", "disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_cls,report_nm,category"
                              f"&category=not.is.null&order=rcept_no&limit=1000&offset={offset}")
         if not page:
             break
@@ -49,6 +54,49 @@ def load_events():
         seen.add(key)
         events.append(r)
     return events
+
+
+def cached(path, keys, fetch):
+    data = json.loads(path.read_text()) if path.exists() else {}
+    for n, k in enumerate(k for k in keys if k not in data):
+        try:
+            data[k] = fetch(k)
+        except Exception as e:
+            print(f"건너뜀 {k}: {e}")
+            data[k] = None
+        if n % 50 == 49:
+            path.write_text(json.dumps(data))  # 끊겨도 이어서
+    path.write_text(json.dumps(data))
+    return data
+
+
+def insider_detail(corp_code):
+    """회사의 임원·주요주주 소유 보고 전부 → [[날짜, 증감 주식수], ...]"""
+    res = bot.http_json("https://opendart.fss.or.kr/api/elestock.json?" + urllib.parse.urlencode(
+        {"crtfc_key": os.environ["DART_API_KEY"], "corp_code": corp_code}))
+    if res["status"] == "013":
+        return []
+    if res["status"] != "000":
+        raise RuntimeError(f"DART 오류 {res['status']}: {res.get('message')}")
+    num = lambda v: int(v.replace(",", "")) if v.strip("-").replace(",", "").isdigit() else 0
+    # ponytail: 증감 = 보유 전체면 새로 임원·주주가 된 첫 보고로 보고 뺌 (그날 처음 산 사람도 같이 빠짐)
+    return [[r["rcept_dt"].replace("-", ""), num(r["sp_stock_lmp_irds_cnt"])] for r in res["list"]
+            if num(r["sp_stock_lmp_irds_cnt"]) != num(r["sp_stock_lmp_cnt"])]
+
+
+def split_insider(events):
+    """임원·주요주주 보고를 그날 회사 전체 순증감으로 매수/매도로 나눔. 0이면 뺌"""
+    corps = sorted({e["corp_code"] for e in events if e["category"] == INSIDER})
+    detail = cached(INSIDER_PATH, corps, insider_detail) if corps else {}
+    out = []
+    for e in events:
+        if e["category"] == INSIDER:
+            net = sum(n for d, n in detail.get(e["corp_code"]) or [] if d == e["rcept_dt"])
+            if not net:
+                continue
+            e = {**e, "category": "임원 매수" if net > 0 else "임원 매도"}
+        out.append(e)
+    return out
 
 
 def event_returns(event, stock, index_by_date):
@@ -89,7 +137,7 @@ def main():
     bot.check_env()
     index = {cls: {d: (o, c) for d, o, c in load_prices(sym)} for cls, sym in [("Y", "KOSPI"), ("K", "KOSDAQ")]}
     cache, results, dropped = {}, defaultdict(lambda: defaultdict(list)), defaultdict(Counter)
-    events = load_events()
+    events = split_insider(load_events())
     for e in events:
         if e["stock_code"] not in cache:
             cache[e["stock_code"]] = load_prices(e["stock_code"])
