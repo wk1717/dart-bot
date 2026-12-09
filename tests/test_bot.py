@@ -329,11 +329,11 @@ class TraderTest(unittest.TestCase):
         with mock.patch.object(trader, "MAX_HOLD", 1), mock.patch("trader.check_env"), \
              mock.patch("trader.trading_days", return_value=self.DAYS), mock.patch("bot.sb", sb), \
              mock.patch("trader.dart_buyback", side_effect=lambda c, b, e: {c: size[c]}), \
-             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=10**9), mock.patch("trader.holdings", return_value={}), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)), mock.patch("trader.holdings", return_value={}), \
              mock.patch("trader.order", return_value="1") as order, mock.patch("bot.send_telegram") as send, \
              mock.patch("trader.save_cash"):
             trader.buy("20261118")
-        order.assert_called_once_with("buy", "big", 100)  # 자리 1개 → 제일 큰 것
+        order.assert_called_once_with("buy", "big", 100, "01", 0)  # 자리 1개 → 제일 큰 것
         text = send.call_args.args[0]
         self.assertIn("건너뜀 small: 매입 비율 0.50%", text)
         self.assertIn("매수 big(big) 100주, 매입 비율 5.00%", text)
@@ -438,7 +438,7 @@ class TraderLedgerTest(unittest.TestCase):
     ROW = {"rcept_no": "r1", "rcept_dt": "20261117", "corp_code": "c", "stock_code": "A", "corp_name": "에이",
            "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}
 
-    def run_buy(self, order, in_account=(), cap=10**9):
+    def run_buy(self, order, in_account=(), cap=10**9, cash=10**9):
         calls = []
 
         def sb(method, path, body=None, *a, **k):
@@ -448,10 +448,11 @@ class TraderLedgerTest(unittest.TestCase):
         with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
              mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value={"r1": "5000"}), \
              mock.patch("trader.quote", return_value=(10000, 100000)), \
-             mock.patch("trader.max_buy_qty", return_value=cap), mock.patch("trader.holdings", return_value={c: 1 for c in in_account}), \
+             mock.patch("trader.max_buy_qty", return_value=(cap, cash)) as m, mock.patch("trader.holdings", return_value={c: 1 for c in in_account}), \
              mock.patch("trader.order", side_effect=order) as o, mock.patch("bot.send_telegram") as send, \
              mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
             trader.buy("20261118")
+        self.max_buy_calls = m.call_args_list
         return calls, o, send.call_args.args[0]
 
     def test_ledger_written_before_order(self):
@@ -468,7 +469,7 @@ class TraderLedgerTest(unittest.TestCase):
         with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
              mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value={"r1": "5000"}), \
              mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.evening_limit", return_value=11000), \
-             mock.patch("trader.max_buy_qty", return_value=10**9) as cap, mock.patch("trader.holdings", return_value={}), \
+             mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)) as cap, mock.patch("trader.holdings", return_value={}), \
              mock.patch("trader.order", side_effect=lambda *a: orders.append(a) or "1"), mock.patch("bot.send_telegram") as send, \
              mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
             trader.buy("20261118", evening=True)
@@ -540,9 +541,15 @@ class TraderLedgerTest(unittest.TestCase):
         order.assert_not_called()
         self.assertIn("건너뜀 에이: 장부에 없는데 계좌에 있음", text)
 
+    def test_last_cash_spent_with_limit_order(self):
+        _, order, text = self.run_buy(lambda *a: "77", cap=6, cash=80_000)  # 시장가면 6주, 8만원 남음
+        self.assertEqual(self.max_buy_calls[-1].args, ("A", 11000))   # 시세 1만원 +10%로 다시 계산
+        order.assert_called_once_with("buy", "A", 6, "00", 11000)
+        self.assertIn("남은 현금 다 씀 (지정가 11,000원)", text)
+
     def test_buy_capped_by_cash(self):
         _, order, text = self.run_buy(lambda *a: "77", cap=7)  # 100만원 ÷ 1만원 = 100주인데 시장가로는 7주까지
-        order.assert_called_once_with("buy", "A", 7)
+        order.assert_called_once_with("buy", "A", 7, "01", 0)
         self.assertIn("7주, 매입 비율 5.00% ⚠️ 현금 부족, 100주 중", text)
         _, order, text = self.run_buy(lambda *a: "77", cap=0)
         order.assert_not_called()
@@ -570,7 +577,7 @@ class TraderLedgerTest(unittest.TestCase):
 
         with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
              mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value={"r1": "5000"}), \
-             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=10**9), mock.patch("trader.holdings", return_value={}), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)), mock.patch("trader.holdings", return_value={}), \
              mock.patch("trader.order") as order, mock.patch("bot.send_telegram") as send, \
              mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
             trader.buy("20261118")
@@ -611,11 +618,11 @@ class BonusTest(unittest.TestCase):
              mock.patch("trader.trading_days", return_value=TraderTest.DAYS), mock.patch("bot.sb", sb), \
              mock.patch("trader.dart_buyback", return_value={self.BUYBACK["rcept_no"]: "5000"}), \
              mock.patch("trader.dart_bonus", return_value={self.BONUS["rcept_no"]: "20261215"}), \
-             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=10**9), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)), \
              mock.patch("trader.holdings", return_value={}), mock.patch("trader.order", return_value="1") as order, \
              mock.patch("bot.send_telegram"), mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
             trader.buy("20261118")
-            order.assert_called_once_with("buy", "A", 100)  # 자리 1개 → 자사주 먼저
+            order.assert_called_once_with("buy", "A", 100, "01", 0)  # 자리 1개 → 자사주 먼저
             with mock.patch.object(trader, "MAX_HOLD", 2):
                 order.reset_mock()
                 trader.buy("20261118")
