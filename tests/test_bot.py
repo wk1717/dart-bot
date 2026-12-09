@@ -63,7 +63,12 @@ class ClassifyTest(unittest.TestCase):
         self.assertEqual(bot.classify("주요사항보고서(유상증자결정)"), "유상증자")
         self.assertEqual(bot.classify("[기재정정]최대주주변경"), "최대주주변경")
         self.assertEqual(bot.classify("단일판매ㆍ공급계약체결"), "공급계약")
-        self.assertIsNone(bot.classify("임원ㆍ주요주주특정증권등소유상황보고서"))
+        self.assertEqual(bot.classify("임원ㆍ주요주주특정증권등소유상황보고서"), "임원·주요주주")
+        self.assertIsNone(bot.classify("임원ㆍ주요주주특정증권등거래계획보고서"))
+        self.assertEqual(bot.classify("주식소각결정"), "주식소각")
+        self.assertEqual(bot.classify("주요사항보고서(타법인주식및출자증권양수결정)"), "타법인 취득")
+        self.assertIsNone(bot.classify("타법인주식및출자증권처분결정"))
+        self.assertIsNone(bot.classify("현금ㆍ현물배당을위한주주명부폐쇄(기준일)결정"))
 
 
 class SupabaseUrlTest(unittest.TestCase):
@@ -261,6 +266,14 @@ class AnalyzeTest(unittest.TestCase):
         self.assertAlmostEqual(ret[3], 0.20 - 0.01)
         self.assertAlmostEqual(ret[5], 0.30 - 0.01)
 
+    def test_insider_split_by_net_change(self):
+        ev = lambda c, d: {"category": "임원·주요주주", "corp_code": c, "rcept_dt": d}
+        detail = {"A": [["20261102", 100], ["20261102", -30]], "B": [["20261102", -5]], "C": [["20261103", 9]]}
+        with mock.patch("analyze.cached", return_value=detail):
+            out = analyze.split_insider([ev("A", "20261102"), ev("B", "20261102"), ev("C", "20261102"),
+                                         {"category": "감자", "corp_code": "A", "rcept_dt": "20261102"}])
+        self.assertEqual([e["category"] for e in out], ["임원 매수", "임원 매도", "감자"])
+
     def test_long_gap_is_trading_halt(self):
         stock = [("20261102", 100, 100)] + [(f"202611{d}", 100, 100) for d in range(20, 26)]
         ret, reason = analyze.event_returns({"rcept_dt": "20261102", "category": "감자"}, stock,
@@ -443,7 +456,48 @@ class TraderLedgerTest(unittest.TestCase):
 
     def test_ledger_written_before_order(self):
         calls, _, _ = self.run_buy(lambda *a: "77")
-        self.assertEqual([c for c in calls if c[1] == "trades"][1:], [("POST", "trades"), ("PATCH", "trades")])
+        self.assertEqual([c for c in calls if c[1] == "trades" and c[0] != "GET"], [("POST", "trades"), ("PATCH", "trades")])
+
+    def test_evening_buys_today_at_overtime_limit(self):
+        row = {**self.ROW, "rcept_dt": "20261118"}  # 오늘 공시
+        orders = []
+
+        def sb(method, path, body=None, *a, **k):
+            return [row] if path.startswith("disclosures") else []
+
+        with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
+             mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value={"r1": "5000"}), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.evening_limit", return_value=11000), \
+             mock.patch("trader.max_buy_qty", return_value=10**9) as cap, mock.patch("trader.holdings", return_value={}), \
+             mock.patch("trader.order", side_effect=lambda *a: orders.append(a) or "1"), mock.patch("bot.send_telegram") as send, \
+             mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
+            trader.buy("20261118", evening=True)
+        self.assertEqual(orders, [("buy", "A", 90, "07", 11000)])  # 100만원 / 상한 11,000원
+        cap.assert_called_once_with("A", 11000)
+        self.assertIn("시간외 매수", send.call_args.args[0])
+
+    def test_unfilled_evening_order_rebought_next_morning(self):
+        trades = [{"rcept_no": "20261117000001", "stock_code": "A", "corp_name": "에이", "buy_date": "20261117"},
+                  {"rcept_no": "20261117000002", "stock_code": "B", "corp_name": "비", "buy_date": "20261117"},
+                  {"rcept_no": "20261116000003", "stock_code": "C", "corp_name": "씨", "buy_date": "20261117"}]  # 아침 매수
+        deleted = []
+
+        def sb(method, path, body=None, *a, **k):
+            if method == "DELETE":
+                deleted.append(path)
+            return trades if method == "GET" else None
+
+        with mock.patch("bot.sb", sb), mock.patch("trader.fill", side_effect=lambda c, *a: (5, 100.0) if c == "B" else None):
+            lines = trader.drop_unfilled_evening("20261117")
+        self.assertEqual(deleted, ["trades?mode=eq.mock&rcept_no=eq.20261117000001"])
+        self.assertEqual(lines, ["다시 삼 에이: 어제 시간외 미체결"])
+
+    def test_evening_trade_sold_same_day_as_morning_trade(self):
+        days = ["20261116", "20261117", "20261118"]  # 오늘 19일
+        self.assertTrue(trader.is_evening({"rcept_no": "20261116000001", "buy_date": "20261116"}))
+        self.assertFalse(trader.due_to_sell("20261117", days, trader.HOLD_DAYS + 1))  # 17일 저녁 매수 → 20일 매도
+        self.assertTrue(trader.due_to_sell("20261116", days, trader.HOLD_DAYS + 1))   # 16일 저녁 = 17일 아침 매수 → 19일 매도
+        self.assertTrue(trader.due_to_sell("20261117", days))
 
     def test_rejected_order_removed_from_ledger(self):
         def order(*a):
