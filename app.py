@@ -137,30 +137,16 @@ def stats_view(view, *keep):
     })
 
 
-PERIODS = {"1개월": 1, "3개월": 3, "6개월": 6, "1년": 12}
+PERIODS = {"1개월": 1, "3개월": 3, "6개월": 6, "1년": 12, "전체": None}
 
 
 def history_period(mode):
-    """토스처럼 기간 버튼 → 누르면 간편 기간 + 직접 선택. 기본 최근 1개월. (시작, 끝) YYYYMMDD"""
+    """기간 버튼 한 줄. 기본 1개월. (시작, 끝) YYYYMMDD"""
     today = pd.Timestamp.today().normalize()
-    key = f"period_{mode}"
-    pick = st.session_state.get(key) or "1개월"
-    rng = st.session_state.get(f"range_{mode}") or ()
-    if pick == "직접 선택" and rng:
-        label = " ~ ".join(f"{d:%m.%d}" for d in rng)
-    else:
-        label = f"최근 {pick if pick in PERIODS else '1개월'}"
-    with st.popover(label):
-        pick = st.segmented_control("기간", [*PERIODS, "직접 선택"], default="1개월", key=key,
-                                    label_visibility="collapsed") or "1개월"
-        if pick == "직접 선택":
-            rng = st.date_input("기간", (today - pd.DateOffset(months=1), today), max_value=today,
-                                key=f"range_{mode}", label_visibility="collapsed")
-    if pick == "직접 선택" and rng:
-        start, end = rng[0], rng[-1]  # 시작만 고른 중이면 그날 하루
-    else:
-        start, end = today - pd.DateOffset(months=PERIODS.get(pick, 1)), today
-    return f"{start:%Y%m%d}", f"{end:%Y%m%d}"
+    pick = st.pills("기간", list(PERIODS), default="1개월", key=f"period_{mode}",
+                    label_visibility="collapsed") or "1개월"
+    start = today - pd.DateOffset(months=PERIODS[pick]) if PERIODS[pick] else pd.Timestamp("2000-01-01")
+    return f"{start:%Y%m%d}", f"{today:%Y%m%d}"
 
 
 def price_slot():
@@ -179,10 +165,48 @@ def search(name):
     return pd.DataFrame(rows)
 
 
+def size_detail():
+    """봇이 사는 유형을 고르면 규모별(하위·중간·상위) 결과"""
+    sz = load_stats("size_stats.csv")
+    if sz is None:
+        return
+    st.markdown('<div style="margin-top:36px;font-weight:600">규모가 클수록 더 오를까</div>', unsafe_allow_html=True)
+    kind = st.pills("유형", list(dict.fromkeys(sz["category"])), default="자사주취득", label_visibility="collapsed")
+    if not kind:
+        return
+    g = sz[sz["category"] == kind]
+    label, days, missing = g["label"].iloc[0], int(g["days"].iloc[0]), int(g["missing"].iloc[0])
+    fmt = (lambda v: f"{v:g}주") if kind == "무상증자" else (lambda v: f"{v:.1%}")
+    view = pd.DataFrame({
+        "그룹": g["group"],
+        label: [f"{fmt(a)} ~ {fmt(b)}" for a, b in zip(g["size_min"], g["size_max"])],
+        "표본": g["n"],
+        "평균": g["mean"] * 100,
+        "중앙값": g["median"] * 100,
+        "하락 비율": g["down"] * 100,
+        "p값": g["p"],
+    })
+    view["판단"] = ["유의" if p < 0.05 else "우연일 수 있음" for p in view["p값"]]
+    st.markdown(f'<div style="opacity:.6;font-size:.9rem">{kind} 공시 {int(g["n"].sum()):,}건, {days}거래일 초과수익률'
+                f'{f" (규모 모르는 {missing:,}건 제외)" if missing else ""}</div>', unsafe_allow_html=True)
+    long = view.melt(id_vars="그룹", value_vars=["평균", "중앙값"], var_name="지표", value_name="초과수익률(%)")
+    st.altair_chart(alt.Chart(long).mark_bar().encode(
+        x=alt.X("그룹:N", sort=["하위", "중간", "상위"], title=None, axis=alt.Axis(labelAngle=0)),
+        xOffset="지표:N",
+        y=alt.Y("초과수익률(%):Q"),
+        color=alt.Color("지표:N", legend=alt.Legend(orient="top", title=None)),
+        tooltip=["그룹", "지표", alt.Tooltip("초과수익률(%):Q", format="+.2f")],
+    ), width="stretch")
+    show(stats_view(view, "그룹", label), right=STAT_NUM + [label])
+    st.caption({"자사주취득": "매입 비율 = 사기로 한 주식 수 ÷ 지금 상장주식수",
+                "자사주신탁": "매입 비율 = 신탁 계약금액 ÷ 공시일 시가총액",
+                "무상증자": "1주당 배정 = 1주 가진 사람이 공짜로 받는 주식 수"}.get(kind, ""))
+
+
 st.title("dart-bot")
 st.caption("DART 공시 유형별로 공시 뒤 주가가 어떻게 움직였는지")
 
-tab1, tab4, tab5, tab2, tab3 = st.tabs(["유형별 결과", "자사주 매입 규모", "모의투자", "공시 추이", "회사 검색"])
+tab1, tab5, tab2, tab3 = st.tabs(["유형별 결과", "모의투자", "공시 추이", "회사 검색"])
 
 with tab1:
     stats = load_stats()
@@ -202,7 +226,7 @@ with tab1:
                       for n, p in zip(view["표본"], view["p값"])]
         view = view.sort_values("평균")
         used = int(view["표본"].sum())
-        st.markdown(f'<div style="opacity:.6;font-size:.9rem">공시 {used:,}건 · {h}거래일 초과수익률</div>',
+        st.markdown(f'<div style="opacity:.6;font-size:.9rem">공시 {used:,}건, {h}거래일 초과수익률</div>',
                     unsafe_allow_html=True)
 
         # 가로 막대: 유형 이름이 세로로 눕지 않게, 평균 순서대로
@@ -218,52 +242,17 @@ with tab1:
         table["표본"] = [f'{n:,}<span style="opacity:.5;margin-left:6px">{n / used:.0%}</span>'
                        for n in view.sort_values("평균", ascending=False)["표본"]]
         show(table, right=STAT_NUM)
-
-with tab4:
-    bb = load_stats("buyback_stats.csv")
-    if bb is None:
-        st.info("data/buyback_stats.csv가 없음 → python3 buyback.py 먼저 실행")
-    else:
-        stats = load_stats()
-        known, unknown = int(bb["n"].sum()), ""
-        if stats is not None and (stats["category"] == "자사주취득").any():
-            n_all = int(stats.loc[stats["category"] == "자사주취득", "n_3d"].iloc[0])
-            unknown = f" · 매입 규모 모르는 {n_all - known:,}건 제외"
-        st.markdown(f'<div style="opacity:.6;font-size:.9rem">자사주취득 공시 {known:,}건 · 3거래일 초과수익률</div>',
-                    unsafe_allow_html=True)
-        view = pd.DataFrame({
-            "그룹": bb["group"],
-            "매입 비율": [f"{a:.2%} ~ {b:.2%}" for a, b in zip(bb["ratio_min"], bb["ratio_max"])],
-            "표본": bb["n"],
-            "평균": bb["mean"] * 100,
-            "중앙값": bb["median"] * 100,
-            "하락 비율": bb["down"] * 100,
-            "p값": bb["p"],
-        })
-        view["판단"] = ["유의" if p < 0.05 else "우연일 수 있음" for p in view["p값"]]
-        # 축에 매입 비율 구간까지: "상위 2.34%~"
-        axis = {g: f"{g} {a:.1%}~" if g == "상위" else f"{g} ~{b:.1%}" if g == "하위" else f"{g} {a:.1%}~{b:.1%}"
-                for g, a, b in zip(bb["group"], bb["ratio_min"], bb["ratio_max"])}
-        long = view.assign(그룹=view["그룹"].map(axis)).melt(id_vars="그룹", value_vars=["평균", "중앙값"], var_name="지표", value_name="초과수익률(%)")
-        st.altair_chart(alt.Chart(long).mark_bar().encode(
-            x=alt.X("그룹:N", sort=list(axis.values()), title=None, axis=alt.Axis(labelAngle=0)),
-            xOffset="지표:N",
-            y=alt.Y("초과수익률(%):Q"),
-            color=alt.Color("지표:N", legend=alt.Legend(orient="top", title=None)),
-            tooltip=["그룹", "지표", alt.Tooltip("초과수익률(%):Q", format="+.2f")],
-        ), width="stretch")
-        show(stats_view(view, "그룹", "매입 비율"), right=STAT_NUM + ["매입 비율"])
-        st.caption(f"매입 비율 = 사기로 한 주식 수 ÷ 지금 상장주식수{unknown}")
+        size_detail()
 
 with tab5:
     mode = st.radio("계좌", ["mock", "real"], format_func=lambda m: trader._CONF[m]["label"], horizontal=True,
                     label_visibility="collapsed")
     conf = trader._CONF[mode]
     each = f"{conf['budget'] // 10_000:,}만원" if conf["budget"] >= 1 else f"총자산의 {conf['budget']:.0%}"
-    bonus = f" + 무상증자(자리 남을 때, {trader.BONUS_HOLD}거래일째 또는 권리락 전 매도)" if conf["bonus"] else ""
-    st.markdown(f"**대상** 전 거래일 {trader.CATEGORY} 공시 · 매입 비율 {trader.MIN_RATIO:.0%} 이상, 큰 순{bonus}  \n"
-                f"**매수** 09:00 시초가 · 종목당 {each} · 최대 {trader.MAX_HOLD}종목  \n"
-                f"**매도** 매수일 포함 {trader.HOLD_DAYS}거래일째 종가")
+    bonus = f"  \n**무상증자** 자리 남으면 삼, {trader.BONUS_HOLD}거래일째나 권리락 전날 매도" if conf["bonus"] else ""
+    st.markdown(f"**자사주취득** 매입 비율 {trader.MIN_RATIO:.0%} 이상, {trader.HOLD_DAYS}거래일째 매도  \n"
+                f"**자사주신탁** 매입 비율 {trader.TRUST_MIN:.0%} 이상, {trader.TRUST_HOLD}거래일째 매도  \n"
+                f"**매수** 매입 비율 큰 순으로 시초가에, 종목당 {each}, 최대 {trader.MAX_HOLD}종목{bonus}")
 
     @st.fragment(run_every="10s")
     def trade_board(mode):
@@ -307,12 +296,20 @@ with tab5:
         if trades.empty:
             st.info("아직 거래 없음")
         else:
-            done = trades.dropna(subset=["sell_price"])
-            ret = done["sell_price"] / done["buy_price"] - 1
-            summary = (f'<span style="opacity:.5;font-size:.85rem;margin-left:8px">실현 수익률 '
-                       f'{pct(ret.mean() * 100)} · {len(done)}건</span>' if len(done) else "")
-            st.markdown(f'<div style="margin-top:28px;font-weight:600">거래 내역{summary}</div>', unsafe_allow_html=True)
-            start, end = history_period(mode)
+            st.markdown('<div style="margin-top:28px;font-weight:600">거래 내역</div>', unsafe_allow_html=True)
+            left, right = st.columns([1, 3], vertical_alignment="center")
+            with left:
+                start, end = history_period(mode)
+            # 이 기간에 판 것만. 수익률 = 번 돈 / 산 돈 (종목마다 금액이 달라서 단순 평균 안 씀)
+            done = trades.dropna(subset=["sell_price", "buy_price"])
+            done = done[(done["sell_date"] >= start) & (done["sell_date"] <= end)]
+            if len(done):
+                qty = done["sell_qty"].fillna(done["qty"])
+                cost, pnl = (done["buy_price"] * qty).sum(), ((done["sell_price"] - done["buy_price"]) * qty).sum()
+                right.markdown(f'<div>실현 손익 <b style="color:{color_of(pnl)}">{pnl:+,.0f}원</b>'
+                               f'<span style="margin-left:8px">{pct(pnl / cost * 100)}</span>'
+                               f'<span style="opacity:.5;margin-left:8px">{len(done)}건</span></div>',
+                               unsafe_allow_html=True)
             st.markdown(history_html(trades, start, end), unsafe_allow_html=True)
 
     trade_board(mode)
