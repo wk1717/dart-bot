@@ -9,6 +9,7 @@ import pandas as pd
 import streamlit as st
 
 import analyze
+import backtest
 import bot
 import prices
 import trader
@@ -147,6 +148,38 @@ def history_period(mode):
                     label_visibility="collapsed") or "1개월"
     start = today - pd.DateOffset(months=PERIODS[pick]) if PERIODS[pick] else pd.Timestamp("2000-01-01")
     return f"{start:%Y%m%d}", f"{today:%Y%m%d}"
+
+
+@st.cache_data(ttl=3600)
+def load_ohlc(code):
+    """일봉 {날짜: (시가, 종가)}. 최근 1년치"""
+    return {d: (int(o), int(c)) for d, o, _, _, c, _ in prices.fetch_chart(code, 250)}
+
+
+def backtest_gap(trades):
+    """정산된 거래가 백테스트 가정보다 얼마나 좋았나(나빴나)"""
+    done = trades.dropna(subset=["sell_price", "buy_price"]) if len(trades) else trades
+    if done.empty:
+        return
+    try:
+        ohlc = {c: load_ohlc(c) for c in done["stock_code"].unique()}
+    except Exception:  # 네이버가 막히면 이 칸만 숨김
+        return
+    rows = backtest.vs_actual(done.to_dict("records"), ohlc)
+    if not rows:
+        return
+    avg = lambda i: sum(r[i] for r in rows) / len(rows) * 100
+    st.markdown('<div style="margin-top:28px;font-weight:600">백테스트와 차이</div>'
+                f'<div>거래당 {pct(avg(3))}p<span style="opacity:.55;margin-left:8px">'
+                f'살 때 {pct(avg(1))}, 팔 때 {pct(avg(2))}, {len(rows)}건</span></div>'
+                '<div style="opacity:.5;font-size:.8rem;margin:4px 0 8px">백테스트는 산 날 시가에 사고 판 날 종가에 판다고 계산함. '
+                '+면 실제가 더 유리. 수수료·세금 전</div>', unsafe_allow_html=True)
+    show(pd.DataFrame({
+        "종목": [t["corp_name"] for t, *_ in rows],
+        "매수 시가 → 체결": [f'{ohlc[t["stock_code"]][t["buy_date"]][0]:,} → {t["buy_price"]:,.0f}원' for t, *_ in rows],
+        "매도 종가 → 체결": [f'{ohlc[t["stock_code"]][t["sell_date"]][1]:,} → {t["sell_price"]:,.0f}원' for t, *_ in rows],
+        "차이": [f"{pct(r * 100)}p" for *_, r in rows],
+    }), right=["매수 시가 → 체결", "매도 종가 → 체결", "차이"])
 
 
 def price_slot():
@@ -316,6 +349,7 @@ with tab5:
             st.markdown(history_html(trades, start, end), unsafe_allow_html=True)
 
     trade_board(mode)
+    backtest_gap(load_trades(mode))
 
 with tab2:
     days = st.select_slider("기간", [30, 90, 180, 365], value=90, format_func=lambda d: f"최근 {d}일")

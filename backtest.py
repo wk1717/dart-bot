@@ -242,6 +242,20 @@ def main():
             w.writerow([d, round(v)] + [round(START_CASH * index[s][d] / index[s][days[0]]) for s in index])
 
 
+def vs_actual(trades, ohlc):
+    """실제 체결 vs 백테스트 가정(산 날 시가 매수, 판 날 종가 매도). ohlc = {코드: {날짜: (시가, 종가)}}
+    → [(거래, 살 때, 팔 때, 수익률 차이)]. +면 실제가 유리, 수수료·세금 전. 시간외 매수는 가정이 달라서 뺌"""
+    out = []
+    for t in trades:
+        px = ohlc.get(t["stock_code"], {})
+        b, s = px.get(t["buy_date"]), px.get(t["sell_date"])
+        if not b or not s or trader.is_evening(t):
+            continue
+        out.append((t, b[0] / t["buy_price"] - 1, t["sell_price"] / s[1] - 1,
+                    t["sell_price"] / t["buy_price"] - s[1] / b[0]))
+    return out
+
+
 SPLIT = "20260101"  # 이 날 전 = 고르는 기간, 이후 = 검증 기간
 
 
