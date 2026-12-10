@@ -165,15 +165,8 @@ def search(name):
     return pd.DataFrame(rows)
 
 
-def size_detail():
-    """봇이 사는 유형을 고르면 규모별(하위·중간·상위) 결과"""
-    sz = load_stats("size_stats.csv")
-    if sz is None:
-        return
-    st.markdown('<div style="margin-top:36px;font-weight:600">규모가 클수록 더 오를까</div>', unsafe_allow_html=True)
-    kind = st.pills("유형", list(dict.fromkeys(sz["category"])), default="자사주취득", label_visibility="collapsed")
-    if not kind:
-        return
+def size_detail(sz, kind):
+    """봇이 사는 유형 하나의 규모별(하위·중간·상위) 결과"""
     g = sz[sz["category"] == kind]
     label, days, missing = g["label"].iloc[0], int(g["days"].iloc[0]), int(g["missing"].iloc[0])
     fmt = (lambda v: f"{v:g}주") if kind == "무상증자" else (lambda v: f"{v:.1%}")
@@ -187,7 +180,7 @@ def size_detail():
         "p값": g["p"],
     })
     view["판단"] = ["유의" if p < 0.05 else "우연일 수 있음" for p in view["p값"]]
-    st.markdown(f'<div style="opacity:.6;font-size:.9rem">{kind} 공시 {int(g["n"].sum()):,}건, {days}거래일 초과수익률'
+    st.markdown(f'<div style="opacity:.6;font-size:.9rem">공시 {int(g["n"].sum()):,}건, {days}거래일 초과수익률'
                 f'{f" (규모 모르는 {missing:,}건 제외)" if missing else ""}</div>', unsafe_allow_html=True)
     long = view.melt(id_vars="그룹", value_vars=["평균", "중앙값"], var_name="지표", value_name="초과수익률(%)")
     st.altair_chart(alt.Chart(long).mark_bar().encode(
@@ -206,7 +199,7 @@ def size_detail():
 st.title("dart-bot")
 st.caption("DART 공시 유형별로 공시 뒤 주가가 어떻게 움직였는지")
 
-tab1, tab5, tab2, tab3 = st.tabs(["유형별 결과", "모의투자", "공시 추이", "회사 검색"])
+tab1, tab4, tab5, tab2, tab3 = st.tabs(["유형별 결과", "규모별 결과", "모의투자", "공시 추이", "회사 검색"])
 
 with tab1:
     stats = load_stats()
@@ -242,7 +235,17 @@ with tab1:
         table["표본"] = [f'{n:,}<span style="opacity:.5;margin-left:6px">{n / used:.0%}</span>'
                        for n in view.sort_values("평균", ascending=False)["표본"]]
         show(table, right=STAT_NUM)
-        size_detail()
+
+with tab4:
+    sz = load_stats("size_stats.csv")
+    if sz is None:
+        st.info("data/size_stats.csv가 없음 → python3 buyback.py 먼저 실행")
+    else:
+        st.caption("봇이 사는 유형을 규모(회사 크기 대비 얼마나 사는지, 얼마나 주는지)로 셋으로 나눠 비교")
+        kinds = list(dict.fromkeys(sz["category"]))
+        for kind, sub in zip(kinds, st.tabs(kinds)):
+            with sub:
+                size_detail(sz, kind)
 
 with tab5:
     mode = st.radio("계좌", ["mock", "real"], format_func=lambda m: trader._CONF[m]["label"], horizontal=True,
