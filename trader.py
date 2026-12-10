@@ -35,9 +35,11 @@ MODE = os.environ.get("KIS_MODE", "mock")  # .env로는 안 바뀜 (import 때 �
 _CONF = {
     "mock": {"base": "https://openapivts.koreainvestment.com:29443", "env": "KIS_", "label": "모의투자",
              "budget": 1_000_000, "account_id": 1, "token": "kis_token.json", "bonus": True,
+             "evening": False,  # 모의투자는 시간외 주문유형을 안 받음 (40970000)
              "tr": {"balance": "VTTC8434R", "buy": "VTTC0012U", "sell": "VTTC0011U", "fill": "VTTC8001R", "psbl": "VTTC8908R"}},
     "real": {"base": "https://openapi.koreainvestment.com:9443", "env": "KIS_REAL_", "label": "실전",
              "budget": 0.33, "account_id": 2, "token": "kis_token_real.json", "bonus": False,
+             "evening": False,  # 시간외 단일가 폐지(APBK3060). 애프터마켓 주문코드 확인되면 다시 켬
              "tr": {"balance": "TTTC8434R", "buy": "TTTC0012U", "sell": "TTTC0011U", "fill": "TTTC0081R", "psbl": "TTTC8908R"}},
 }
 if MODE not in _CONF:
@@ -348,6 +350,9 @@ def is_retry(evening):
 
 def buy(today=None, evening=False):
     check_env()
+    if evening and not CONF["evening"]:
+        print(f"{CONF['label']}는 시간외 매수 안 함")
+        return
     today = today or date.today().strftime("%Y%m%d")
     days = trading_days(today)
     # 저녁엔 오늘 공시, 아침엔 전 거래일 공시
