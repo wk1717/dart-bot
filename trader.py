@@ -486,7 +486,26 @@ def sell(today=None):
             continue
         bot.sb("PATCH", book(f"rcept_no=eq.{t['rcept_no']}"), {"sell_date": today, "sell_odno": odno})
         lines.append(f"매도 {t['corp_name']}({t['stock_code']}) {qty}주" if qty else f"정리 {t['corp_name']}: 잔고 없음")
+    lines += sell_leftovers(open_, held, days)
     report("매도", lines)
+
+
+def sell_leftovers(open_, held, days):
+    """최근 판 종목인데 잔고가 남았으면(시장가 매도가 덜 체결됨) 남은 만큼 다시 팖. 또 덜 팔리면 다음 날 또
+    봇이 판 적 있는 종목만 → 직접 산 다른 주식은 안 건드림"""
+    lines, open_codes = [], {t["stock_code"] for t in open_}
+    sold = {t["stock_code"]: t["corp_name"] for t in bot.sb("GET", book(f"select=stock_code,corp_name&sell_date=gte.{days[0]}"))}
+    for code, name in sold.items():
+        qty = held.get(code, 0)
+        if not qty or code in open_codes:
+            continue
+        try:
+            order("sell", code, qty)
+        except Exception as e:
+            lines.append(f"실패 {name}: 남은 {qty}주 {e}")
+            continue
+        lines.append(f"남은 주식 매도 {name}({code}) {qty}주 (지난 매도 덜 체결)")
+    return lines
 
 
 def settle(today=None):
