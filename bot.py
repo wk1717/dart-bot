@@ -102,6 +102,8 @@ def sb(method, path, body=None, prefer=None, count=False):
 
 
 def classify(report_nm):
+    if "자회사의 주요경영사항" in report_nm:  # 자회사 일을 지주사가 대신 낸 것. 그 회사 주가 얘기가 아님
+        return None
     for category, words in CATEGORIES.items():
         if any(w in report_nm for w in words):
             return category
