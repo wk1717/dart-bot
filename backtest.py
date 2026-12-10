@@ -24,6 +24,9 @@ TAX = 0.0020    # 매도 증권거래세 2026년 (코스피는 농특세 포함 
 OUT_PATH = bot.ROOT / "data" / "backtest.csv"
 BONUS_PATH = bot.ROOT / "data" / "bonus_detail.json"
 BONUS_HOLDS = [5, 8, 10]
+TRUST = trader.TRUST
+TRUST_PATH = bot.ROOT / "data" / "trust_detail.json"
+TRUST_MINS = [0.01, 0.02, 0.03]
 
 
 def simulate(signals, days, prices, fee=FEE, tax=TAX):
@@ -113,7 +116,7 @@ def load_bonus(days, prices, hold):
     """무상증자 신호. 권리락(기준일 전 거래일)이 오면 그 전날 종가로 팖, 사는 날이 이미 권리락 뒤면 안 삼"""
     corp = {r["rcept_no"]: r for r in bot.sb("GET", "disclosures?select=rcept_no,corp_code,corp_name&category=eq.무상증자")}
     events = [e for e in analyze.load_events() if trader.is_bonus(e) and e["corp_cls"] in bot.LISTED]
-    detail = buyback.cached(BONUS_PATH, sorted({corp[e["rcept_no"]]["corp_code"] for e in events}), bonus_detail)
+    detail = analyze.cached(BONUS_PATH, sorted({corp[e["rcept_no"]]["corp_code"] for e in events}), bonus_detail)
     signals, skipped = defaultdict(list), 0
     for e in events:
         record = corp[e["rcept_no"]]
@@ -136,6 +139,44 @@ def load_bonus(days, prices, hold):
         # 자리 다툼에선 자사주 뒤로 (매입 비율 하한과 같은 값)
         signals[buy_day].append((trader.MIN_RATIO, e["stock_code"], record["corp_name"], hold, last_day))
     return signals, skipped
+
+
+def trust_detail(corp_code):
+    return trader.dart_trust(corp_code, "20231101", date.today().strftime("%Y%m%d"))
+
+
+def load_trust(days, prices):
+    """자사주신탁 신호. 매입 비율 = 계약금액 / (공시일 종가 × 상장주식수), 봇처럼 TRUST_HOLD일 보유
+    → ({매수일: [(비율, 코드, 이름, 보유일, None)]}, [(비율, 3일 초과수익률)])"""
+    corp, offset = {}, 0
+    while True:
+        page = bot.sb("GET", f"disclosures?select=rcept_no,corp_code,corp_name&category=eq.{TRUST}"
+                             f"&order=rcept_no&limit=1000&offset={offset}")
+        if not page:
+            break
+        corp.update((r["rcept_no"], r) for r in page)
+        offset += 1000
+    events = [e for e in analyze.load_events() if e["category"] == TRUST and e["corp_cls"] in bot.LISTED]
+    detail = analyze.cached(TRUST_PATH, sorted({corp[e["rcept_no"]]["corp_code"] for e in events}), trust_detail)
+    shares = analyze.cached(buyback.SHARES_PATH, sorted({e["stock_code"] for e in events}), buyback.listed_shares)
+    index = {cls: {d: (o, c) for d, o, c in analyze.load_prices(s)} for cls, s in [("Y", "KOSPI"), ("K", "KOSDAQ")]}
+    signals, by_ratio = defaultdict(list), []
+    for e in events:
+        rows = analyze.load_prices(e["stock_code"])
+        close = dict((d, c) for d, _, c in rows).get(e["rcept_dt"])
+        amount = trader.buyback_qty(detail.get(corp[e["rcept_no"]]["corp_code"]) or {}, e["rcept_no"])  # 숫자만 꺼냄
+        total = shares.get(e["stock_code"])
+        buy_day = next((d for d in days if d > e["rcept_dt"]), None)
+        if not (close and amount and total and buy_day):
+            continue
+        ratio = amount / (close * total)
+        ret, reason = analyze.event_returns(e, rows, index[e["corp_cls"]])
+        if not reason:
+            by_ratio.append((ratio, ret[buyback.H]))
+        if e["stock_code"] not in prices:
+            prices[e["stock_code"]] = {d: (o, c, rows[i - 1][2]) for i, (d, o, c) in enumerate(rows) if i}
+        signals[buy_day].append((ratio, e["stock_code"], corp[e["rcept_no"]]["corp_name"], trader.TRUST_HOLD, None))
+    return signals, by_ratio
 
 
 def report(equity, trades, days, label):
@@ -168,6 +209,24 @@ def main():
         if b:
             print(f"    무상증자만 {len(b)}건, 거래당 평균 {sum(b) / len(b):+.2%}, 승률 {sum(r > 0 for r in b) / len(b):.0%}"
                   f"  (기준일 모름·이미 권리락 {skipped}건 제외)")
+
+    trust, by_ratio = load_trust(days, prices)
+    by_ratio.sort()
+    n = len(by_ratio)
+    print(f"\n자사주신탁 매입 비율별 {buyback.H}일 초과수익률 ({n}건)")
+    for name, part in [("하위", by_ratio[:n // 3]), ("중간", by_ratio[n // 3:2 * n // 3]), ("상위", by_ratio[2 * n // 3:])]:
+        st = analyze.summarize([r for _, r in part])
+        print(f"  {name} {part[0][0]:.2%}~{part[-1][0]:.2%}  {st['n']}건  평균 {st['mean']:+.2%}  "
+              f"중앙값 {st['median']:+.2%}  p {st['p']:.3f}")
+    for low in TRUST_MINS:
+        both = defaultdict(list, {d: list(v) for d, v in signals.items()})
+        for d, v in trust.items():
+            both[d] += [x for x in v if x[0] >= low]
+        eq, tr = simulate(both, days, prices)
+        report(eq, tr, days, f"+자사주신탁 {low:.0%} 이상")
+        t = [x["ret"] for x in tr if any(x["code"] == c and x["buy_date"] == d for d, v in trust.items() for _, c, *_ in v)]
+        if t:
+            print(f"    신탁만 {len(t)}건, 거래당 평균 {sum(t) / len(t):+.2%}, 승률 {sum(r > 0 for r in t) / len(t):.0%}")
 
     by_year = defaultdict(list)
     for t in trades:
