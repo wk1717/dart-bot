@@ -344,7 +344,7 @@ class TraderTest(BuyTestCase):
              mock.patch("trader.order", return_value="1") as order, mock.patch("bot.send_telegram") as send, \
              mock.patch("trader.save_cash"):
             trader.buy("20261118")
-        order.assert_called_once_with("buy", "big", 100, "01", 0)  # 자리 1개 → 제일 큰 것
+        order.assert_called_once_with("buy", "big", 100, "00", 11000)  # 자리 1개 → 제일 큰 것
         text = send.call_args.args[0]
         self.assertIn("건너뜀 small: 매입 비율 0.50%", text)
         self.assertIn("매수 big(big) 100주, 매입 비율 5.00%", text)
@@ -365,7 +365,7 @@ class TraderTest(BuyTestCase):
              mock.patch("bot.send_telegram") as send, mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
             trader.buy("20261118")
         buyback.assert_not_called()
-        order.assert_called_once_with("buy", "b", 100, "01", 0)
+        order.assert_called_once_with("buy", "b", 100, "00", 11000)
         text = send.call_args.args[0]
         self.assertIn("건너뜀 s: 신탁 매입 비율 1.50% (2% 미만)", text)
         self.assertIn("매수 b(b) 100주, 신탁 매입 비율 3.00%", text)
@@ -629,15 +629,14 @@ class TraderLedgerTest(BuyTestCase):
         order.assert_not_called()
         self.assertIn("건너뜀 에이: 장부에 없는데 계좌에 있음", text)
 
-    def test_last_cash_spent_with_limit_order(self):
-        _, order, text = self.run_buy(lambda *a: "77", cap=6, cash=80_000)  # 시장가면 6주, 8만원 남음
-        self.assertEqual(self.max_buy_calls[-1].args, ("A", 11000))   # 시세 1만원 +10%로 다시 계산
+    def test_buy_with_limit_ten_percent_up(self):
+        _, order, _ = self.run_buy(lambda *a: "77", cap=6)
+        self.assertEqual(self.max_buy_calls[-1].args, ("A", 11000))   # 시세 1만원 +10%로 계산
         order.assert_called_once_with("buy", "A", 6, "00", 11000)
-        self.assertIn("남은 현금 다 씀 (지정가 11,000원)", text)
 
     def test_buy_capped_by_cash(self):
-        _, order, text = self.run_buy(lambda *a: "77", cap=7)  # 100만원 ÷ 1만원 = 100주인데 시장가로는 7주까지
-        order.assert_called_once_with("buy", "A", 7, "01", 0)
+        _, order, text = self.run_buy(lambda *a: "77", cap=7)  # 100만원 ÷ 1만원 = 100주인데 현금으로는 7주까지
+        order.assert_called_once_with("buy", "A", 7, "00", 11000)
         self.assertIn("7주, 매입 비율 5.00% ⚠️ 현금 부족, 100주 중", text)
         _, order, text = self.run_buy(lambda *a: "77", cap=0)
         order.assert_not_called()
@@ -710,7 +709,7 @@ class BonusTest(BuyTestCase):
              mock.patch("trader.holdings", return_value={}), mock.patch("trader.order", return_value="1") as order, \
              mock.patch("bot.send_telegram"), mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
             trader.buy("20261118")
-            order.assert_called_once_with("buy", "A", 100, "01", 0)  # 자리 1개 → 자사주 먼저
+            order.assert_called_once_with("buy", "A", 100, "00", 11000)  # 자리 1개 → 자사주 먼저
             with mock.patch.object(trader, "MAX_HOLD", 2):
                 order.reset_mock()
                 trader.buy("20261118")
