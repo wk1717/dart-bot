@@ -14,6 +14,8 @@ python3 trader.py settle 15:40 실행. 매도 체결가로 수익률 계산해�
 규칙은 analyze.py, buyback.py 결과 기준
 - 자사주취득 3일 평균 +1.76%
 - 매입 비율(취득예정 주식 / 상장주식) 1% 미만은 효과 없음(-0.14%, p 0.726) → 안 삼. 큰 것부터 삼
+- 자사주신탁(자기주식취득 신탁계약): 매입 비율(계약금액 / 시총) 2% 이상만, 5거래일째 매도. 자사주와 비율로 같이 줄 세움
+  백테스트 자사주만 +84.0% → 신탁 2%·5일 추가 +219.7%, 최대낙폭 -4.4% → -4.0% (비용 후, 2023-11~2026-12)
 - 무상증자(모의만): 8거래일째 매도, 권리락이 먼저 오면 그 전날 매도. 자리는 자사주 다음
   백테스트 자사주만 +81.1% → 무상증자 8일 추가 +128.0% (비용 후, 2023-11~2026-11)
 """
@@ -45,11 +47,14 @@ BASE = CONF["base"]
 TOKEN_PATH = bot.ROOT / "data" / CONF["token"]  # 모의 토큰을 실전 서버에 보내지 않게 따로
 TR = CONF["tr"]
 CATEGORY = "자사주취득"
+TRUST = "자사주신탁"
 BUDGET = CONF["budget"]  # 종목당. 1보다 작으면 총자산(현금+주식) 비율 → 번 만큼 같이 커짐
 MAX_HOLD = 10
 HOLD_DAYS = 3        # 산 날 포함
 BONUS_HOLD = 8       # 무상증자
 MIN_RATIO = 0.01     # 매입 비율 하한
+TRUST_MIN = 0.02     # 신탁은 1~2%가 약함 (3일 +0.65%)
+TRUST_HOLD = 5       # 4~6일이 비슷하게 좋음, 8일부터 낙폭 커짐
 LAST_CASH = 100_000  # 현금이 이보다 적으면 남은 걸 다 씀 (시장가 대신 지정가로)
 ENV_KEYS = [CONF["env"] + k for k in ("APP_KEY", "APP_SECRET", "ACCOUNT")]
 
@@ -162,16 +167,25 @@ def tick_floor(px):
     return px // tick * tick
 
 
-def dart_buyback(corp_code, bgn, end):
-    """DART 자기주식 취득 결정 상세 → {접수번호: 취득예정 보통주 수(문자열)}"""
+def dart_list(api, corp_code, bgn, end):
     q = urllib.parse.urlencode({"crtfc_key": os.environ["DART_API_KEY"], "corp_code": corp_code,
                                 "bgn_de": bgn, "end_de": end})
-    res = bot.http_json(f"https://opendart.fss.or.kr/api/tsstkAqDecsn.json?{q}")
+    res = bot.http_json(f"https://opendart.fss.or.kr/api/{api}.json?{q}")
     if res["status"] == "013":
-        return {}
+        return []
     if res["status"] != "000":
         raise RuntimeError(f"DART {res['status']} {res.get('message')}")
-    return {r["rcept_no"]: r["aqpln_stk_ostk"] for r in res["list"]}
+    return res["list"]
+
+
+def dart_buyback(corp_code, bgn, end):
+    """DART 자기주식 취득 결정 상세 → {접수번호: 취득예정 보통주 수(문자열)}"""
+    return {r["rcept_no"]: r["aqpln_stk_ostk"] for r in dart_list("tsstkAqDecsn", corp_code, bgn, end)}
+
+
+def dart_trust(corp_code, bgn, end):
+    """DART 자기주식취득 신탁계약 체결 결정 상세 → {접수번호: 계약금액(문자열)}"""
+    return {r["rcept_no"]: r["ctr_prc"] for r in dart_list("tsstkAqTrctrCnsDecsn", corp_code, bgn, end)}
 
 
 def same_filing(detail, rcept_no):
@@ -187,14 +201,8 @@ def buyback_qty(detail, rcept_no):
 
 def dart_bonus(corp_code, bgn, end):
     """DART 무상증자 결정 상세 → {접수번호: 신주배정기준일 YYYYMMDD}"""
-    q = urllib.parse.urlencode({"crtfc_key": os.environ["DART_API_KEY"], "corp_code": corp_code,
-                                "bgn_de": bgn, "end_de": end})
-    res = bot.http_json(f"https://opendart.fss.or.kr/api/fricDecsn.json?{q}")
-    if res["status"] == "013":
-        return {}
-    if res["status"] != "000":
-        raise RuntimeError(f"DART {res['status']} {res.get('message')}")
-    return {r["rcept_no"]: "".join(c for c in r["nstk_asstd"] if c.isdigit()) for r in res["list"]}
+    return {r["rcept_no"]: "".join(c for c in r["nstk_asstd"] if c.isdigit())
+            for r in dart_list("fricDecsn", corp_code, bgn, end)}
 
 
 def is_bonus(r):
@@ -341,17 +349,17 @@ def buy(today=None, evening=False):
     lines = [] if evening else drop_unfilled_evening(days[-1])
     if evening:
         days = days + [today]
-    cats = f"in.({CATEGORY},무상증자)" if CONF["bonus"] else f"eq.{CATEGORY}"
+    cats = f"in.({CATEGORY},{TRUST}" + (",무상증자)" if CONF["bonus"] else ")")
     rows = bot.sb("GET", f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm,category"
                          f"&category={cats}&rcept_dt=gt.{days[-2]}&corp_cls=in.({','.join(bot.LISTED)})")
-    rows = [r for r in rows if r["category"] == CATEGORY or is_bonus(r)]
+    rows = [r for r in rows if r["category"] in (CATEGORY, TRUST) or is_bonus(r)]
     trades = bot.sb("GET", book("select=rcept_no,stock_code,sell_date"))
     open_ = [t for t in trades if not t["sell_date"]]
     signals = pick_signals(rows, days, {t["rcept_no"] for t in trades}, {t["stock_code"] for t in open_})
     in_account = holdings()  # 장부엔 없는데 계좌에 있는 종목은 안 삼 (장부 쓰기가 실패했던 경우 등)
     ranked = []
     for r in signals:
-        if r["category"] != CATEGORY:  # 무상증자: 자리는 자사주 다음 (비율 0)
+        if r["category"] == "무상증자":  # 자리는 자사주 다음 (비율 0)
             try:
                 base = same_filing(dart_bonus(r["corp_code"], r["rcept_dt"], r["rcept_dt"]), r["rcept_no"])
                 px, _ = quote(r["stock_code"])
@@ -363,18 +371,22 @@ def buy(today=None, evening=False):
             else:
                 ranked.append((0, px, r))
             continue
+        trust = r["category"] == TRUST
         try:
-            qty = buyback_qty(dart_buyback(r["corp_code"], r["rcept_dt"], r["rcept_dt"]), r["rcept_no"])
+            fetch = dart_trust if trust else dart_buyback
+            qty = buyback_qty(fetch(r["corp_code"], r["rcept_dt"], r["rcept_dt"]), r["rcept_no"])  # 신탁은 금액
             px, shares = quote(r["stock_code"])
         except Exception as e:
             lines.append(f"실패 {r['corp_name']}: {e}")
             continue
+        ratio = qty / (px * shares if trust else shares) if qty else 0
+        low = TRUST_MIN if trust else MIN_RATIO
         if not qty:
             lines.append(f"건너뜀 {r['corp_name']}: 매입 규모 모름")
-        elif qty / shares < MIN_RATIO:
-            lines.append(f"건너뜀 {r['corp_name']}: 매입 비율 {qty / shares:.2%} (1% 미만)")
+        elif ratio < low:
+            lines.append(f"건너뜀 {r['corp_name']}: {'신탁 ' if trust else ''}매입 비율 {ratio:.2%} ({low:.0%} 미만)")
         else:
-            ranked.append((qty / shares, px, r))
+            ranked.append((ratio, px, r))
     ranked.sort(key=lambda x: -x[0])  # 크게 사는 것부터
     each = budget() if ranked else 0  # 하루 한 번 정함. 앞 종목 사고 나면 총자산은 그대로라 같은 금액
     for ratio, px, r in ranked[:max(0, MAX_HOLD - len(open_))]:
@@ -428,7 +440,7 @@ def buy(today=None, evening=False):
             lines.append(f"확인 필요 {r['corp_name']}: 주문 결과 모름 ({e})")
             continue
         bot.sb("PATCH", key, {"buy_odno": odno})
-        lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"매입 비율 {ratio:.2%}" if ratio else "무상증자")
+        lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"{'신탁 ' if r['category'] == TRUST else ''}매입 비율 {ratio:.2%}" if ratio else "무상증자")
                      + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else "")
                      + (f", 남은 현금 다 씀 (지정가 {price:,}원)" if dvsn == "00" else ""))
     report("시간외 매수" if evening else "매수", lines)
@@ -454,7 +466,8 @@ def sell(today=None):
                 base = None  # 기준일 모르면 권리락 넘기지 않게 바로 팖
             due = not base or ex_rights_soon(today, base) or due_to_sell(t["buy_date"], days, BONUS_HOLD + is_evening(t))
         else:
-            due = due_to_sell(t["buy_date"], days, HOLD_DAYS + is_evening(t))
+            hold = TRUST_HOLD if r and r["category"] == TRUST else HOLD_DAYS
+            due = due_to_sell(t["buy_date"], days, hold + is_evening(t))
         if not due:
             continue
         qty = held.get(t["stock_code"], 0)  # 부분 체결도 있으니 실제 잔고 기준
