@@ -1,11 +1,15 @@
-"""자사주취득 공시를 매입 규모별로 나눠서 초과수익률 비교
+"""봇이 사는 유형(자사주취득·자사주신탁·무상증자)을 규모별로 셋으로 나눠 초과수익률 비교
 
 python3 buyback.py
 
-매입 비율 = 취득예정 보통주 수 / 상장주식수
-DART 상세(tsstkAqDecsn)와 상장주식수(KIS 현재가 조회)는 data/에 캐시
+규모
+- 자사주취득: 취득예정 보통주 수 / 상장주식수
+- 자사주신탁: 계약금액 / (공시일 종가 × 상장주식수)
+- 무상증자: 1주당 새로 주는 주식 수
+DART 상세와 상장주식수(KIS 현재가 조회)는 data/에 캐시. 결과는 data/size_stats.csv (app.py에서 읽음)
 """
 import csv
+import json
 from datetime import date
 
 import analyze
@@ -13,13 +17,21 @@ import bot
 import trader
 
 DETAIL_PATH = bot.ROOT / "data" / "buyback_detail.json"
+TRUST_PATH = bot.ROOT / "data" / "trust_detail.json"
+BONUS_PATH = bot.ROOT / "data" / "bonus_size.json"
 SHARES_PATH = bot.ROOT / "data" / "shares.json"
-STATS_PATH = bot.ROOT / "data" / "buyback_stats.csv"  # app.py에서 읽음
-H = 3  # 봇이 3거래일 들고 있음
+STATS_PATH = bot.ROOT / "data" / "size_stats.csv"
+H = 3  # 자사주취득 보유일 (backtest.py도 씀)
+# 유형: (규모 이름, 몇 거래일 수익률). 봇 보유일에 맞춤. 무상증자는 8일인데 5일까지만 계산함
+KINDS = {"자사주취득": ("매입 비율", H), "자사주신탁": ("매입 비율", 5), "무상증자": ("1주당 배정", 5)}
 
 
-def dart_detail(corp_code):
-    return trader.dart_buyback(corp_code, "20231101", date.today().strftime("%Y%m%d"))
+def since_start(fetch):
+    return lambda corp_code: fetch(corp_code, "20231101", date.today().strftime("%Y%m%d"))
+
+
+def bonus_size(corp_code, bgn, end):
+    return {r["rcept_no"]: r["nstk_ascnt_ps_ostk"] for r in trader.dart_list("fricDecsn", corp_code, bgn, end)}
 
 
 def listed_shares(code):
@@ -27,44 +39,52 @@ def listed_shares(code):
     return trader.quote(code)[1]
 
 
+def number(detail, rcept_no):
+    v = (trader.same_filing(detail or {}, rcept_no) or "").replace(",", "")
+    try:
+        return float(v) or None
+    except ValueError:
+        return None
+
+
 def main():
     trader.check_env()
-    events = [e for e in analyze.load_events() if e["category"] == "자사주취득"]
-    corp = {}
-    offset = 0
-    while True:
-        page = bot.sb("GET", f"disclosures?select=rcept_no,corp_code&category=eq.자사주취득"
-                             f"&order=rcept_no&limit=1000&offset={offset}")
-        if not page:
-            break
-        corp.update((r["rcept_no"], r["corp_code"]) for r in page)
-        offset += 1000
-    detail = analyze.cached(DETAIL_PATH, sorted({corp[e["rcept_no"]] for e in events}), dart_detail)
-    shares = analyze.cached(SHARES_PATH, sorted({e["stock_code"] for e in events}), listed_shares)
-
+    all_events = analyze.load_events()
+    events = {k: [e for e in all_events if e["category"] == k and (k != "무상증자" or trader.is_bonus(e))] for k in KINDS}
+    corps = lambda k: sorted({e["corp_code"] for e in events[k]})
+    detail = {"자사주취득": analyze.cached(DETAIL_PATH, corps("자사주취득"), since_start(trader.dart_buyback)),
+              "자사주신탁": analyze.cached(TRUST_PATH, corps("자사주신탁"), since_start(trader.dart_trust)),
+              "무상증자": analyze.cached(BONUS_PATH, corps("무상증자"), since_start(bonus_size))}
+    shares = analyze.cached(SHARES_PATH, sorted({e["stock_code"] for k in ["자사주취득", "자사주신탁"] for e in events[k]}),
+                            listed_shares)
     index = {cls: {d: (o, c) for d, o, c in analyze.load_prices(s)} for cls, s in [("Y", "KOSPI"), ("K", "KOSDAQ")]}
-    rows, missing = [], 0
-    for e in events:
-        qty = trader.buyback_qty(detail.get(corp[e["rcept_no"]]) or {}, e["rcept_no"])
-        total = shares.get(e["stock_code"])
-        ret, reason = analyze.event_returns(e, analyze.load_prices(e["stock_code"]), index[e["corp_cls"]])
-        if reason:
-            continue
-        if not qty or not total:
-            missing += 1
-            continue
-        rows.append((qty / total, ret[H]))
 
-    rows.sort()
-    n = len(rows)
-    print(f"자사주취득 {n}건 (매입 규모 모름 {missing}건 제외), {H}일 초과수익률\n")
-    print(f"{'그룹':<6}{'매입 비율':>16}{'표본':>6}{'평균':>9}{'중앙값':>9}{'하락비율':>9}{'p값':>8}")
     out = []
-    for name, part in [("하위", rows[:n // 3]), ("중간", rows[n // 3:2 * n // 3]), ("상위", rows[2 * n // 3:])]:
-        s = analyze.summarize([r for _, r in part])
-        print(f"{name:<6}{part[0][0]:>7.2%} ~ {part[-1][0]:>6.2%}{s['n']:>6}{s['mean']:>+9.2%}{s['median']:>+9.2%}"
-              f"{s['down']:>9.0%}{s['p']:>8.3f}")
-        out.append({"group": name, "ratio_min": part[0][0], "ratio_max": part[-1][0], **s})
+    for kind, (label, h) in KINDS.items():
+        rows, missing = [], 0
+        for e in events[kind]:
+            stock = analyze.load_prices(e["stock_code"])
+            ret, reason = analyze.event_returns(e, stock, index[e["corp_cls"]])
+            if reason:
+                continue
+            size = number(detail[kind].get(e["corp_code"]), e["rcept_no"])
+            if size and kind != "무상증자":
+                close = dict((d, c) for d, _, c in stock).get(e["rcept_dt"])
+                total = shares.get(e["stock_code"])
+                size = size / total * (1 / close if kind == "자사주신탁" else 1) if total and close else None
+            if not size:
+                missing += 1
+                continue
+            rows.append((size, ret[h]))
+        rows.sort()
+        n = len(rows)
+        print(f"\n{kind} {n}건 (규모 모름 {missing}건 제외), {h}일 초과수익률")
+        for name, part in [("하위", rows[:n // 3]), ("중간", rows[n // 3:2 * n // 3]), ("상위", rows[2 * n // 3:])]:
+            s = analyze.summarize([r for _, r in part])
+            print(f"  {name} {part[0][0]:.4g} ~ {part[-1][0]:.4g}  {s['n']}건  평균 {s['mean']:+.2%}  "
+                  f"중앙값 {s['median']:+.2%}  p {s['p']:.3f}")
+            out.append({"category": kind, "label": label, "days": h, "missing": missing, "group": name,
+                        "size_min": part[0][0], "size_max": part[-1][0], **s})
     with STATS_PATH.open("w", newline="") as f:
         w = csv.DictWriter(f, fieldnames=list(out[0]))
         w.writeheader()

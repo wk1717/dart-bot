@@ -25,7 +25,7 @@ OUT_PATH = bot.ROOT / "data" / "backtest.csv"
 BONUS_PATH = bot.ROOT / "data" / "bonus_detail.json"
 BONUS_HOLDS = [5, 8, 10]
 TRUST = trader.TRUST
-TRUST_PATH = bot.ROOT / "data" / "trust_detail.json"
+TRUST_PATH = buyback.TRUST_PATH
 TRUST_MINS = [0.01, 0.02, 0.03]
 
 
