@@ -1,6 +1,7 @@
 """모의투자 봇 규칙 그대로 과거에 돌려보기
 
-python3 backtest.py   (buyback.py를 먼저 돌려서 data/ 캐시가 있어야 함)
+python3 backtest.py       (buyback.py를 먼저 돌려서 data/ 캐시가 있어야 함)
+python3 backtest.py oos   과적합 검증: 2025년까지로 규칙(매입 비율 하한·보유일)을 고르고 2026년에 그대로 돌려봄
 
 봇과 같은 규칙: 공시 다음 거래일 시가 매수(수량은 전날 종가 기준) · 종목당 100만원 · 최대 10종목 ·
 매입 비율 1% 이상 큰 순 · 매수일 포함 3거래일째 종가 매도
@@ -241,5 +242,58 @@ def main():
             w.writerow([d, round(v)] + [round(START_CASH * index[s][d] / index[s][days[0]]) for s in index])
 
 
+SPLIT = "20260101"  # 이 날 전 = 고르는 기간, 이후 = 검증 기간
+
+
+def oos():
+    """봇 규칙은 전체 기간을 보고 골랐음 → 앞 기간만 보고 골랐어도 같은 걸 골랐는지, 뒤 기간에도 먹히는지"""
+    bot.check_env()
+    signals, days, prices = load()
+    trust, _ = load_trust(days, prices)
+    trader.MIN_RATIO = 0  # 하한은 아래 combo에서 거름
+
+    def combo(bb_min, bb_hold, t_min, t_hold):
+        out = defaultdict(list)
+        for d, v in signals.items():
+            out[d] += [(r, c, n, bb_hold, None) for r, c, n in v if r >= bb_min]
+        for d, v in trust.items():
+            out[d] += [(r, c, n, t_hold, None) for r, c, n, *_ in v if t_min and r >= t_min]
+        return out
+
+    def run(sig, ds):
+        eq, tr = simulate(sig, ds, prices)
+        values = [v for _, v in eq]
+        return values[-1] / START_CASH - 1, mdd(values), len(tr)
+
+    periods = [[d for d in days if d < SPLIT], [d for d in days if d >= SPLIT]]
+    grid = [(bm, bh, tm, th) for bm in [0.005, 0.01, 0.02] for bh in [2, 3, 5]
+            for tm in [None, 0.01, 0.02, 0.03] for th in ([5] if tm is None else [3, 4, 5, 6, 8])]
+    rows = []
+    for g in grid:
+        sig = combo(*g)
+        rows.append((g, *(run(sig, ds) for ds in periods)))
+    rows.sort(key=lambda r: -r[1][0])
+    test_rank = {g: i + 1 for i, (g, *_) in enumerate(sorted(rows, key=lambda r: -r[2][0]))}
+
+    def show(label, row):
+        (bm, bh, tm, th), a, b = row
+        rule = f"자사주 {bm:.1%}↑ {bh}일" + (f", 신탁 {tm:.0%}↑ {th}일" if tm else ", 신탁 안 삼")
+        print(f"{label:8} {rule:28} 고르는 기간 {a[0]:+7.1%} (낙폭 {a[1]:.1%}) | 검증 {b[0]:+7.1%} (낙폭 {b[1]:.1%}, {b[2]}건)"
+              f"  검증 순위 {test_rank[row[0]]}/{len(rows)}")
+
+    print(f"고르는 기간 {periods[0][0]}~{periods[0][-1]}, 검증 기간 {periods[1][0]}~{periods[1][-1]}, 규칙 {len(rows)}개\n")
+    for i, r in enumerate(rows[:5]):
+        show(f"앞 {i + 1}위", r)
+    by_rule = {r[0]: r for r in rows}
+    show("지금 봇", by_rule[(0.01, 3, 0.02, 5)])
+    show("자사주만", by_rule[(0.01, 3, None, 5)])
+    tests = sorted(r[2][0] for r in rows)
+    print(f"\n검증 기간 전체 규칙 중앙값 {tests[len(tests) // 2]:+.1%}, 최고 {tests[-1]:+.1%}, 최저 {tests[0]:+.1%}")
+    index = {s: dict((d, c) for d, _, c in analyze.load_prices(s)) for s in ["KOSPI", "KOSDAQ"]}
+    for s, px in index.items():
+        print(f"[{s}] 검증 기간 {px[periods[1][-1]] / px[periods[1][0]] - 1:+.1%}")
+
+
 if __name__ == "__main__":
-    main()
+    import sys
+    oos() if sys.argv[1:] == ["oos"] else main()
