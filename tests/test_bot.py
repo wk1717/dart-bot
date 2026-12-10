@@ -394,6 +394,13 @@ class TraderTest(BuyTestCase):
         order.assert_called_once_with("sell", "L", 121)
         self.assertEqual(lines, ["남은 주식 매도 남음(L) 121주 (지난 매도 덜 체결)"])
 
+    def test_mock_skips_evening(self):
+        with mock.patch.dict(trader.CONF, evening=False), mock.patch("trader.check_env"), \
+             mock.patch("bot.sb") as sb, mock.patch("trader.order") as order:
+            trader.buy("20261118", evening=True)
+        sb.assert_not_called()
+        order.assert_not_called()
+
     def test_retry_run_does_not_repeat_skips(self):
         rows = [{"rcept_no": "s", "rcept_dt": "20261117", "corp_code": "s", "stock_code": "s", "corp_name": "s",
                  "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}]
@@ -502,6 +509,18 @@ class BacktestTest(unittest.TestCase):
         self.assertEqual(equity[-1][1], backtest.START_CASH + 1000 * 100 + 2000 * 100)
 
 
+class VsActualTest(unittest.TestCase):
+    def test_gap_against_open_close(self):
+        t = {"rcept_no": "20261130000001", "stock_code": "A", "buy_date": "20261201", "sell_date": "20261203",
+             "buy_price": 1010, "sell_price": 1090}
+        evening = {**t, "rcept_no": "20261201000001"}  # 공시 당일 시간외 매수
+        ohlc = {"A": {"20261201": (1000, 0), "20261203": (0, 1100)}}
+        [(row, buy, sell, ret)] = backtest.vs_actual([t, evening, {**t, "stock_code": "B"}], ohlc)
+        self.assertAlmostEqual(buy, 1000 / 1010 - 1)   # 시가보다 비싸게 삼 → -
+        self.assertAlmostEqual(sell, 1090 / 1100 - 1)  # 종가보다 싸게 팜 → -
+        self.assertAlmostEqual(ret, 1090 / 1010 - 1100 / 1000)
+
+
 class TraderLedgerTest(BuyTestCase):
     """주문 전에 장부부터 쓰고, 끝나면 장부와 계좌를 맞춰봄"""
     ROW = {"rcept_no": "r1", "rcept_dt": "20261117", "corp_code": "c", "stock_code": "A", "corp_name": "에이",
@@ -535,7 +554,7 @@ class TraderLedgerTest(BuyTestCase):
         def sb(method, path, body=None, *a, **k):
             return [row] if path.startswith("disclosures") else []
 
-        with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
+        with mock.patch.dict(trader.CONF, evening=True), mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
              mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value={"r1": "5000"}), \
              mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.evening_limit", return_value=11000), \
              mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)) as cap, mock.patch("trader.holdings", return_value={}), \
