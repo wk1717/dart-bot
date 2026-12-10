@@ -1,6 +1,6 @@
 .env
 data/*
 !data/event_stats.csv
-!data/buyback_stats.csv
+!data/size_stats.csv
 __pycache__/
 .venv/

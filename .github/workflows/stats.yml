@@ -1,7 +1,7 @@
 name: stats
 
 on:
-  # 주 1회 주가 갱신 → 유형별·매입 규모별 통계 다시 계산 → 바뀌면 main에 커밋 (대시보드가 바로 반영)
+  # 주 1회 주가 갱신 → 유형별·규모별 통계 다시 계산 → 바뀌면 main에 커밋 (대시보드가 바로 반영)
   # 몇 시간 밀려도 상관없어서 GitHub schedule 씀. 토 KST 10:00
   schedule:
     - cron: "0 1 * * 6"
@@ -13,7 +13,7 @@ permissions:
 jobs:
   stats:
     runs-on: ubuntu-latest
-    timeout-minutes: 60  # 임원 보고 회사별 DART 조회가 붙어서 늘림
+    timeout-minutes: 90  # 임원 보고·신탁·무상증자 회사별 DART 조회, 신탁 종목 상장주식수(KIS 1초 1건) 때문에
     env:
       TZ: Asia/Seoul
       DART_API_KEY: ${{ secrets.DART_API_KEY }}
@@ -38,7 +38,7 @@ jobs:
       - run: python3 buyback.py
       - name: 바뀐 통계 커밋
         run: |
-          git add data/event_stats.csv data/buyback_stats.csv
+          git add data/event_stats.csv data/size_stats.csv
           git diff --cached --quiet && exit 0
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "chore: 공시 유형별 통계 주간 갱신"
