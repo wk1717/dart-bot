@@ -1,7 +1,7 @@
 """자동매매 봇 (한국투자증권). KIS_MODE=real이면 실전 계좌, 없으면 모의 계좌
 두 계좌가 같은 신호로 따로 삼. 장부(trades)와 잔고(account)는 계좌별로 나눔
 
-python3 trader.py buy    08:40 실행. 전 거래일 자사주취득 공시 종목을 시장가 매수 → 09:00 시가 체결
+python3 trader.py buy    08:40 실행. 전 거래일 공시 종목을 시세 +10% 지정가로 매수 → 09:00 시가 체결
                          09:05에 한 번 더 실행. 08:40 주문이 거절된 것만 다시 삼 (산 건 trades에 있어서 건너뜀)
                          끝에 체결된 매수가를 buy_price에, 계좌 잔고를 account에 저장 (화면용)
 python3 trader.py evening 16:30·17:30 실행. 그날 공시 종목을 시간외 단일가(16:00~18:00, 10분마다 체결)로 매수
@@ -57,7 +57,6 @@ BONUS_HOLD = 8       # 무상증자
 MIN_RATIO = 0.01     # 매입 비율 하한
 TRUST_MIN = 0.02     # 신탁은 1~2%가 약함 (3일 +0.65%)
 TRUST_HOLD = 5       # 4~6일이 비슷하게 좋음, 8일부터 낙폭 커짐
-LAST_CASH = 100_000  # 현금이 이보다 적으면 남은 걸 다 씀 (시장가 대신 지정가로)
 ENV_KEYS = [CONF["env"] + k for k in ("APP_KEY", "APP_SECRET", "ACCOUNT")]
 
 
@@ -417,14 +416,11 @@ def buy(today=None, evening=False):
             lines.append(f"건너뜀 {r['corp_name']}: 장부에 없는데 계좌에 있음")
             continue
         want = qty
-        dvsn, price = ("07", px) if evening else ("01", 0)
+        # 시장가는 상한가(+30%)만큼 현금을 잡아둬서 08:40엔 다른 종목 살 돈이 묶임 → 시세 +10% 지정가. 시가에 체결
+        # 시가가 전일 종가 +10%를 넘는 건 7% (자사주·무상증자 600건) → 그땐 장중에 내려오면 체결
+        dvsn, price = ("07", px) if evening else ("00", tick_floor(px * 11 // 10))
         try:
-            cap, cash = max_buy_qty(r["stock_code"], price)
-            if not evening and cash < LAST_CASH:
-                # 자투리 현금: 시장가는 +30% 증거금이라 20%가 놂 → 시세 +10% 지정가로 다 씀
-                # 시가가 전일 종가 +10%를 넘는 건 7% (자사주·무상증자 600건) → 그땐 장중에 내려오면 체결
-                dvsn, price = "00", tick_floor(px * 11 // 10)
-                cap, _ = max_buy_qty(r["stock_code"], price)
+            cap, _ = max_buy_qty(r["stock_code"], price)
             qty = min(qty, cap)  # 현금이 모자라면 살 수 있는 만큼만
         except Exception as e:
             lines.append(f"실패 {r['corp_name']}: 매수가능 조회 {e}")
@@ -451,8 +447,7 @@ def buy(today=None, evening=False):
             continue
         bot.sb("PATCH", key, {"buy_odno": odno})
         lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"{'신탁 ' if r['category'] == TRUST else ''}매입 비율 {ratio:.2%}" if ratio else "무상증자")
-                     + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else "")
-                     + (f", 남은 현금 다 씀 (지정가 {price:,}원)" if dvsn == "00" else ""))
+                     + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else ""))
     if is_retry(evening):  # 건너뜀은 첫 실행 때 이미 알림
         print("\n".join(l for l in lines if l.startswith("건너뜀")))
         lines = [l for l in lines if not l.startswith("건너뜀")]
