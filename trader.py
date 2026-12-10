@@ -341,6 +341,11 @@ def fill_buy_prices():
             bot.alert_error(f"매수가 채우기 {t['corp_name']}: {type(e).__name__}: {e}", title=f"{CONF['label']} 매수가 기록 실패")
 
 
+def is_retry(evening):
+    """두 번째 실행인지 (아침 08:40 → 09:05, 저녁 16:30 → 17:30)"""
+    return datetime.now().hour >= (17 if evening else 9)
+
+
 def buy(today=None, evening=False):
     check_env()
     today = today or date.today().strftime("%Y%m%d")
@@ -443,6 +448,9 @@ def buy(today=None, evening=False):
         lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"{'신탁 ' if r['category'] == TRUST else ''}매입 비율 {ratio:.2%}" if ratio else "무상증자")
                      + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else "")
                      + (f", 남은 현금 다 씀 (지정가 {price:,}원)" if dvsn == "00" else ""))
+    if is_retry(evening):  # 건너뜀은 첫 실행 때 이미 알림
+        print("\n".join(l for l in lines if l.startswith("건너뜀")))
+        lines = [l for l in lines if not l.startswith("건너뜀")]
     report("시간외 매수" if evening else "매수", lines)
     fill_buy_prices()
     save_cash()
