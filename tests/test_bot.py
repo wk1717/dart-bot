@@ -383,6 +383,17 @@ class TraderTest(BuyTestCase):
                 trader.sell("x")
             self.assertEqual(order.called, sold)
 
+    def test_sell_leftover_from_partial_fill(self):
+        sold = [{"stock_code": "L", "corp_name": "남음"}, {"stock_code": "Z", "corp_name": "다팜"},
+                {"stock_code": "O", "corp_name": "보유중"}]
+        open_ = [{"stock_code": "O"}]
+        held = {"L": 121, "O": 5, "M": 7}  # M은 봇이 판 적 없는 종목
+        with mock.patch("bot.sb", return_value=sold) as sb, mock.patch("trader.order", return_value="9") as order:
+            lines = trader.sell_leftovers(open_, held, self.DAYS)
+        self.assertIn("sell_date=gte.20261113", sb.call_args.args[1])
+        order.assert_called_once_with("sell", "L", 121)
+        self.assertEqual(lines, ["남은 주식 매도 남음(L) 121주 (지난 매도 덜 체결)"])
+
     def test_retry_run_does_not_repeat_skips(self):
         rows = [{"rcept_no": "s", "rcept_dt": "20261117", "corp_code": "s", "stock_code": "s", "corp_name": "s",
                  "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}]
