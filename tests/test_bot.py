@@ -124,9 +124,9 @@ class HttpRetryTest(unittest.TestCase):
 class CollectTest(unittest.TestCase):
     def setUp(self):
         self.sb = FakeSB()
-        patcher = mock.patch("bot.sb", self.sb)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+        for patcher in [mock.patch("bot.sb", self.sb), mock.patch.dict(os.environ, ENV)]:  # CI엔 .env가 없음
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def test_saves_all_listed_once_without_alerts(self):
         with mock.patch("bot.http_json", return_value=FIXTURE), \
