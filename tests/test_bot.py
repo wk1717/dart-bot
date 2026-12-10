@@ -24,6 +24,14 @@ FIXTURE = {**_raw, "list": [{**i, "rcept_dt": TODAY} for i in _raw["list"]]}
 ENV = {k: "x" for k in bot.ENV_KEYS}
 
 
+class BuyTestCase(unittest.TestCase):
+    def setUp(self):
+        # 테스트 도는 시각에 따라 재실행(건너뜀 알림 안 함)으로 잡히지 않게. TraderModeTest가 trader를 reload해서 테스트마다
+        p = mock.patch("trader.is_retry", return_value=False)
+        p.start()
+        self.addCleanup(p.stop)
+
+
 class FakeSB:
     """bot.sb에서 쓰는 요청만 흉내"""
 
@@ -291,7 +299,7 @@ class AnalyzeTest(unittest.TestCase):
             self.assertEqual(analyze.load_prices("X"), [("20261102", 100.0, 100.0)])
 
 
-class TraderTest(unittest.TestCase):
+class TraderTest(BuyTestCase):
     DAYS = ["20261113", "20261116", "20261117"]  # 금, 월, 화 → 오늘은 수 20261118
 
     def row(self, no, dt, code, nm="주요사항보고서(자기주식취득결정)"):
@@ -374,6 +382,19 @@ class TraderTest(unittest.TestCase):
                  mock.patch("bot.send_telegram"):
                 trader.sell("x")
             self.assertEqual(order.called, sold)
+
+    def test_retry_run_does_not_repeat_skips(self):
+        rows = [{"rcept_no": "s", "rcept_dt": "20261117", "corp_code": "s", "stock_code": "s", "corp_name": "s",
+                 "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}]
+        for retry, sent in [(False, True), (True, False)]:
+            with mock.patch("trader.is_retry", return_value=retry), mock.patch("trader.check_env"), \
+                 mock.patch("trader.trading_days", return_value=self.DAYS), \
+                 mock.patch("bot.sb", lambda m, p, *a, **k: rows if p.startswith("disclosures") else []), \
+                 mock.patch("trader.dart_buyback", return_value={"s": "500"}), mock.patch("trader.quote", return_value=(10000, 100000)), \
+                 mock.patch("trader.holdings", return_value={}), mock.patch("bot.send_telegram") as send, \
+                 mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
+                trader.buy("20261118")
+            self.assertEqual(send.called, sent)
 
     def test_settle_returns(self):
         trades = [{"rcept_no": "1", "corp_name": "가"}, {"rcept_no": "2", "corp_name": "나"}]
@@ -470,7 +491,7 @@ class BacktestTest(unittest.TestCase):
         self.assertEqual(equity[-1][1], backtest.START_CASH + 1000 * 100 + 2000 * 100)
 
 
-class TraderLedgerTest(unittest.TestCase):
+class TraderLedgerTest(BuyTestCase):
     """주문 전에 장부부터 쓰고, 끝나면 장부와 계좌를 맞춰봄"""
     ROW = {"rcept_no": "r1", "rcept_dt": "20261117", "corp_code": "c", "stock_code": "A", "corp_name": "에이",
            "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}
@@ -622,7 +643,7 @@ class TraderLedgerTest(unittest.TestCase):
         self.assertIn("실패 에이: 장부 쓰기", send.call_args.args[0])
 
 
-class BonusTest(unittest.TestCase):
+class BonusTest(BuyTestCase):
     """무상증자: 자사주 다음 자리, 8거래일째 또는 권리락 전에 팖"""
     BUYBACK = {"rcept_no": "20261117000001", "rcept_dt": "20261117", "corp_code": "c1", "stock_code": "A",
                "corp_name": "에이", "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}
