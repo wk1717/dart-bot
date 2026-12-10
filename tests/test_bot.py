@@ -71,6 +71,7 @@ class ClassifyTest(unittest.TestCase):
         self.assertIsNone(bot.classify("현금ㆍ현물배당을위한주주명부폐쇄(기준일)결정"))
         self.assertEqual(bot.classify("자기주식취득신탁계약체결결정"), "자사주신탁")
         self.assertIsNone(bot.classify("자기주식취득신탁계약해지결정"))
+        self.assertIsNone(bot.classify("주요사항보고서(자기주식취득결정)(자회사의 주요경영사항)"))
 
 
 class SupabaseUrlTest(unittest.TestCase):
@@ -339,6 +340,40 @@ class TraderTest(unittest.TestCase):
         text = send.call_args.args[0]
         self.assertIn("건너뜀 small: 매입 비율 0.50%", text)
         self.assertIn("매수 big(big) 100주, 매입 비율 5.00%", text)
+
+    def test_trust_ratio_by_market_cap(self):
+        rows = [{"rcept_no": n, "rcept_dt": "20261117", "corp_code": n, "stock_code": n, "corp_name": n,
+                 "report_nm": "주요사항보고서(자기주식취득신탁계약체결결정)", "category": "자사주신탁"} for n in ["s", "b"]]
+        amount = {"s": "15,000,000", "b": "30,000,000"}  # 시총 10억 → 1.5%, 3%
+
+        def sb(method, path, body=None, *a, **k):
+            return rows if path.startswith("disclosures") else []
+
+        with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=self.DAYS), \
+             mock.patch("bot.sb", sb), mock.patch("trader.dart_trust", side_effect=lambda c, b, e: {c: amount[c]}), \
+             mock.patch("trader.dart_buyback") as buyback, \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)), \
+             mock.patch("trader.holdings", return_value={}), mock.patch("trader.order", return_value="1") as order, \
+             mock.patch("bot.send_telegram") as send, mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
+            trader.buy("20261118")
+        buyback.assert_not_called()
+        order.assert_called_once_with("buy", "b", 100, "01", 0)
+        text = send.call_args.args[0]
+        self.assertIn("건너뜀 s: 신탁 매입 비율 1.50% (2% 미만)", text)
+        self.assertIn("매수 b(b) 100주, 신탁 매입 비율 3.00%", text)
+
+    def test_trust_sold_on_fifth_day(self):
+        trade = {"rcept_no": "t1", "stock_code": "T", "corp_name": "티", "buy_date": "20261113"}
+        disc = {"rcept_no": "t1", "corp_code": "c", "category": "자사주신탁", "report_nm": "자기주식취득신탁계약체결결정"}
+        # days는 오늘 전 거래일까지. 금 매수 → 오늘 수 18일 = 4일째, 목 19일 = 5일째
+        for days, sold in [(["20261113", "20261116", "20261117"], False),
+                           (["20261113", "20261116", "20261117", "20261118"], True)]:
+            with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=days), \
+                 mock.patch("bot.sb", lambda m, p, *a, **k: [disc] if p.startswith("disclosures") else ([trade] if m == "GET" else None)), \
+                 mock.patch("trader.holdings", return_value={"T": 10}), mock.patch("trader.order", return_value="9") as order, \
+                 mock.patch("bot.send_telegram"):
+                trader.sell("x")
+            self.assertEqual(order.called, sold)
 
     def test_settle_returns(self):
         trades = [{"rcept_no": "1", "corp_name": "가"}, {"rcept_no": "2", "corp_name": "나"}]
