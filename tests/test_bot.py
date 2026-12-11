@@ -394,6 +394,12 @@ class TraderTest(BuyTestCase):
         order.assert_called_once_with("sell", "L", 121)
         self.assertEqual(lines, ["남은 주식 매도 남음(L) 121주 (지난 매도 덜 체결)"])
 
+    def test_sell_day_skips_weekend(self):
+        t = {"rcept_no": "20261209000001", "buy_date": "20261210"}  # 목요일 매수
+        self.assertEqual(trader.sell_day(t, "자사주취득"), date(2026, 12, 14))  # 3거래일째 = 월
+        self.assertEqual(trader.sell_day(t, trader.TRUST), date(2026, 12, 16))  # 5거래일째 = 수
+        self.assertEqual(trader.sell_day({**t, "rcept_no": "20261210000001"}, "자사주취득"), date(2026, 12, 15))  # 시간외 +1
+
     def test_mock_skips_evening(self):
         with mock.patch.dict(trader.CONF, evening=False), mock.patch("trader.check_env"), \
              mock.patch("bot.sb") as sb, mock.patch("trader.order") as order:
