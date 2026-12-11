@@ -182,6 +182,17 @@ def backtest_gap(trades):
     }), right=["매수 시가 → 체결", "매도 종가 → 체결", "차이"])
 
 
+@st.cache_data(ttl=600)
+def load_categories(rcepts):
+    rows = bot.sb("GET", f"disclosures?select=rcept_no,category&rcept_no=in.({','.join(rcepts)})")
+    return {r["rcept_no"]: r["category"] for r in rows}
+
+
+def sell_day_text(t, category):
+    d = trader.sell_day(t, category)
+    return "오늘" if d == datetime.now(ZoneInfo("Asia/Seoul")).date() else f'{d.month}/{d.day} ({"월화수목금토일"[d.weekday()]})'
+
+
 def price_slot():
     # 장중(평일 09:00~15:35)엔 10초마다 새 값, 그 밖엔 하루 한 번
     now = datetime.now(ZoneInfo("Asia/Seoul"))
@@ -316,6 +327,10 @@ with tab5:
                         f'<span style="font-size:1rem;font-weight:400;opacity:.5;margin-left:10px">{total}</span></div>'
                         f'{change}<div style="opacity:.5;font-size:.85rem;margin:4px 0 20px">매수금액 {cost:,}원</div>',
                         unsafe_allow_html=True)
+            try:
+                cats = load_categories(tuple(held["rcept_no"]))
+            except Exception:  # 못 읽으면 자사주취득 기준으로
+                cats = {}
             ret = (value_each / cost_each - 1) * 100
             order = ret.sort_values(ascending=False).index  # 수익률 높은 순, 체결 대기는 맨 뒤
             gray = '<span style="opacity:.5">체결 대기</span>'
@@ -328,7 +343,8 @@ with tab5:
                 "수익률": [f'{pct(r)}<div style="color:{color_of(r)};opacity:.7;font-size:.8rem">{v - c:+,.0f}원</div>'
                         if f else '<div style="transform:translateY(50%)">-</div><div style="font-size:.8rem">&nbsp;</div>'  # 두 줄짜리 행과 높이 맞추고 가운데로
                         for r, v, c, f in zip(ret, value_each, cost_each, filled)],
-            }).loc[order], right=["수량", "매수 평균가", "현재가", "평가금액", "수익률"])
+                "매도일": [sell_day_text(t, cats.get(t["rcept_no"])) for t in held.to_dict("records")],
+            }, index=held.index).loc[order], right=["수량", "매수 평균가", "현재가", "평가금액", "수익률", "매도일"])
         if trades.empty:
             st.info("아직 거래 없음")
         else:
