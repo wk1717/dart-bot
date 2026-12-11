@@ -311,6 +311,15 @@ def due_to_sell(buy_date, days, hold=HOLD_DAYS):
     return sum(buy_date < d for d in days) >= hold - 2
 
 
+def sell_day(t, category):
+    """화면용 매도 예정일 date. 주말만 빼고 셈 → 사이에 공휴일 있으면 실제는 하루씩 늦음. 무상증자 권리락 전날 매도는 반영 안 함"""
+    hold = {TRUST: TRUST_HOLD, "무상증자": BONUS_HOLD}.get(category, HOLD_DAYS) + is_evening(t)
+    d = datetime.strptime(t["buy_date"], "%Y%m%d").date()
+    for _ in range(hold - 1):
+        d += timedelta(days=3 if d.weekday() == 4 else 1)
+    return d
+
+
 def settle_lines(trades, filled, closed):
     """(DB에 쓸 값, 알림 줄). filled = {접수번호: (매수 체결, 매도 체결)}, closed = 이미 정산된 거래 (누적 계산용)"""
     updates, lines, done = [], [], list(closed)
