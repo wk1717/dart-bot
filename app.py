@@ -1,4 +1,5 @@
 import html
+import re
 import time
 import urllib.parse
 from datetime import datetime
@@ -216,12 +217,50 @@ ASK_LIMIT = 50  # 하루 Claude 답변 수. Haiku라 1회 1~2원
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def rag_search(q):
-    return rag.search(q)
+    """조각 10개 → (공시별 가장 비슷한 조각 하나씩 = 카드, 그 공시들의 조각 전부 = 답변 근거)"""
+    hits, docs = rag.search(q, 10), {}
+    for h in hits:
+        docs.setdefault(h["rcept_no"], h)
+    best = max((h["similarity"] for h in docs.values()), default=0)
+    # 1등보다 한참 덜 비슷한 건 뺌 (회사 이름을 콕 집어 물으면 다른 회사 공시는 잡음)
+    cards = [h for h in docs.values() if h["similarity"] >= best - 0.1][:5]
+    keep = {h["rcept_no"] for h in cards}
+    return cards, [h for h in hits if h["rcept_no"] in keep]
+
+
+EXAMPLES = ["한미반도체 신탁 계약금액은?", "피스피스스튜디오는 자사주를 왜 취득했어?", "가장 최근 무상증자 공시는?"]
+
+
+def dart_url(rcept_no):
+    return f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={rcept_no}"
+
+
+def chunk_card(h):
+    """조각 → (날짜, 회사, 유형, 미리보기). 표지(회사 주소·대표이사·전화)는 건너뜀"""
+    head, body = h["text"].split("\n", 1)
+    day, title = head[1:9], head[11:]  # "[20261211] 회사 주요사항보고서(...)"
+    corp = re.split(r"\s*(?:\[[^]]*\])?주요사항보고서", title)[0]
+    kind = next((k for w, k in [("신탁", "자사주신탁"), ("자기주식", "자사주취득"), ("무상증자", "무상증자")] if w in title), title)
+    kind += " (정정)" if "정정" in title else ""
+    body = re.sub(r"^.*?작\s*성\s*책\s*임\s*자.*?\(전\s*화\)\s*[\d-]+\s*", "", body)
+    return f"{day[:4]}-{day[4:6]}-{day[6:]}", corp, kind, body
+
+
+def cite(answer, docs):
+    """답 안의 [접수번호]를 근거 카드 번호 [1](DART 링크)로"""
+    order = [d["rcept_no"] for d in docs]
+
+    def num(m):
+        no = m.group(1)
+        if no not in order:
+            order.append(no)
+        return f"[[{order.index(no) + 1}]]({dart_url(no)})"
+    return re.sub(r"\[(\d{14})\]", num, answer)
 
 
 @st.cache_data(ttl=86400, show_spinner=False)
-def rag_ask(q):
-    return rag.ask(q)
+def rag_ask(q, hits):
+    return rag.ask(q, hits=hits)
 
 
 @st.cache_resource
@@ -413,30 +452,37 @@ with tab3:
             }))
 
 with tab6:
-    st.caption("자사주취득·자사주신탁·무상증자 공시 원문에서 찾아 줘요. 예) 한미반도체 신탁 계약금액은? · 피스피스스튜디오는 자사주를 왜 취득했어?")
-    q = st.text_input("질문", max_chars=200)
+    st.caption("자사주취득·자사주신탁·무상증자 공시 원문에서 찾아 줘요")
+    st.pills("예시", EXAMPLES, key="rag_pick", label_visibility="collapsed",
+             on_change=lambda: st.session_state.update(rag_q=st.session_state.rag_pick or ""))
+    q = st.text_input("질문", key="rag_q", max_chars=200, placeholder="예) 코리아에프티는 어느 증권사와 신탁계약을 맺었어?")
+    docs, chunks = [], []
     if q:
         try:
-            hits = rag_search(q)
+            docs, chunks = rag_search(q)
         except RuntimeError as e:
             st.warning("검색이 잠깐 몰렸어요. 1분 뒤에 다시 해 주세요." if "429" in str(e) else f"검색 실패: {e}")
-            hits = []
-        if hits and st.button("요약해서 답하기"):
+    if docs:
+        if st.button("요약해서 답하기", type="primary"):
             today, used = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d"), ask_count()
             if used.get(today, 0) >= ASK_LIMIT:
-                st.warning(f"오늘 답변 {ASK_LIMIT}번을 다 썼어요. 아래 검색 결과는 계속 볼 수 있어요.")
+                st.warning(f"오늘 답변 {ASK_LIMIT}번을 다 썼어요. 아래 근거 공시는 계속 볼 수 있어요.")
             else:
                 used[today] = used.get(today, 0) + 1
-                with st.spinner("공시 읽는 중"):
-                    try:
-                        answer, _ = rag_ask(q)
-                        st.markdown(answer)
-                        st.caption("공시 원문만 보고 만든 요약이에요. 투자 판단 근거로 쓰지 마세요.")
-                    except Exception as e:
-                        st.warning(f"답변 실패: {e}")
-        for h in hits:
-            head, body = h["text"].split("\n", 1)
-            url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={h['rcept_no']}"
-            day, title = head[1:9], head[11:]  # "[20261211] 회사 제목"
-            st.markdown(f"**[{title}]({url})** · {day[:4]}-{day[4:6]}-{day[6:]} · 유사도 {h['similarity']:.2f}")
-            st.text(body[:300] + "…")
+                st.session_state.rag_asked = q
+        if st.session_state.get("rag_asked") == q:
+            with st.container(border=True):
+                st.markdown("**답변**")
+                try:
+                    with st.spinner("공시 읽는 중"):
+                        answer, _ = rag_ask(q, chunks)
+                    st.markdown(cite(answer, docs))
+                    st.caption("공시 원문만 보고 만든 요약이에요. 투자 판단 근거로 쓰지 마세요.")
+                except Exception as e:
+                    st.warning(f"답변 실패: {e}")
+        st.markdown("**근거 공시**")
+        for i, h in enumerate(docs, 1):
+            day, corp, kind, body = chunk_card(h)
+            with st.container(border=True):
+                st.markdown(f"**[{i}] {corp}** · {kind} · {day} · [원문 보기]({dart_url(h['rcept_no'])})")
+                st.caption(body[:250] + "…")

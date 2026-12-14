@@ -112,14 +112,15 @@ def search(q, k=5):
 
 SYSTEM = """너는 한국 상장사 공시를 읽어 주는 도우미다.
 <공시> 안의 조각만 근거로 한국어로 짧게 답한다. 조각에 없는 내용은 추측하지 말고 "공시에서 찾을 수 없음"이라고 한다.
-문장마다 근거 조각의 접수번호를 [20261211000363]처럼 붙인다. 투자 추천이나 매수·매도 의견은 말하지 않는다."""
+"답변:" 같은 머리말 없이 바로 답한다. 문장마다 근거 조각의 접수번호를 [20261211000363]처럼 붙인다. 투자 추천이나 매수·매도 의견은 말하지 않는다."""
 
 
-def ask(q, k=5):
-    """비슷한 조각 k개를 찾아 Claude(Haiku)가 그것만 보고 답함. (답, 근거 조각들) 반환"""
+def ask(q, k=5, hits=None):
+    """비슷한 조각 k개를 찾아 Claude(Haiku)가 그것만 보고 답함. (답, 근거 조각들) 반환
+    hits를 주면 다시 검색 안 함 (대시보드: 화면에 보인 근거로 답하고, Voyage 호출도 아낌)"""
     import anthropic  # 대시보드·수집만 돌릴 땐 필요 없어서 여기서
 
-    hits = search(q, k)
+    hits = hits or search(q, k)
     docs = "\n\n".join(f'<조각 접수번호="{h["rcept_no"]}">\n{h["text"]}\n</조각>' for h in hits)
     msg = anthropic.Anthropic().messages.create(
         model="claude-haiku-5-5",
