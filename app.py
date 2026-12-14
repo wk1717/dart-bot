@@ -12,6 +12,7 @@ import analyze
 import backtest
 import bot
 import prices
+import rag
 import trader
 
 st.set_page_config(page_title="dart-bot", layout="wide")
@@ -209,6 +210,25 @@ def search(name):
     return pd.DataFrame(rows)
 
 
+rag.RETRY_WAITS = ()  # Voyage 무료 한도(분당 3회)에 걸리면 기다리지 않고 바로 알림
+ASK_LIMIT = 50  # 하루 Claude 답변 수. Haiku라 1회 1~2원
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def rag_search(q):
+    return rag.search(q)
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def rag_ask(q):
+    return rag.ask(q)
+
+
+@st.cache_resource
+def ask_count():
+    return {}  # ponytail: 앱 재시작하면 0부터. 정확히 막으려면 Supabase에 기록
+
+
 def size_detail(sz, kind):
     """봇이 사는 유형 하나의 규모별(하위·중간·상위) 결과"""
     g = sz[sz["category"] == kind]
@@ -243,7 +263,7 @@ def size_detail(sz, kind):
 st.title("dart-bot")
 st.caption("DART 공시 유형별로 공시 뒤 주가가 어떻게 움직였는지")
 
-tab1, tab4, tab5, tab2, tab3 = st.tabs(["유형별 결과", "규모별 결과", "모의투자", "공시 추이", "회사 검색"])
+tab1, tab4, tab5, tab2, tab3, tab6 = st.tabs(["유형별 결과", "규모별 결과", "모의투자", "공시 추이", "회사 검색", "공시 질문"])
 
 with tab1:
     stats = load_stats()
@@ -391,3 +411,32 @@ with tab3:
                 "유형": found["category"].fillna("-"),
                 "공시": found["report_nm"].map(html.escape),
             }))
+
+with tab6:
+    st.caption("자사주취득·자사주신탁·무상증자 공시 원문에서 찾아 줘요. 예) 한미반도체 신탁 계약금액은? · 피스피스스튜디오는 자사주를 왜 취득했어?")
+    q = st.text_input("질문", max_chars=200)
+    if q:
+        try:
+            hits = rag_search(q)
+        except RuntimeError as e:
+            st.warning("검색이 잠깐 몰렸어요. 1분 뒤에 다시 해 주세요." if "429" in str(e) else f"검색 실패: {e}")
+            hits = []
+        if hits and st.button("요약해서 답하기"):
+            today, used = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d"), ask_count()
+            if used.get(today, 0) >= ASK_LIMIT:
+                st.warning(f"오늘 답변 {ASK_LIMIT}번을 다 썼어요. 아래 검색 결과는 계속 볼 수 있어요.")
+            else:
+                used[today] = used.get(today, 0) + 1
+                with st.spinner("공시 읽는 중"):
+                    try:
+                        answer, _ = rag_ask(q)
+                        st.markdown(answer)
+                        st.caption("공시 원문만 보고 만든 요약이에요. 투자 판단 근거로 쓰지 마세요.")
+                    except Exception as e:
+                        st.warning(f"답변 실패: {e}")
+        for h in hits:
+            head, body = h["text"].split("\n", 1)
+            url = f"https://dart.fss.or.kr/dsaf001/main.do?rcpNo={h['rcept_no']}"
+            day, title = head[1:9], head[11:]  # "[20261211] 회사 제목"
+            st.markdown(f"**[{title}]({url})** · {day[:4]}-{day[4:6]}-{day[6:]} · 유사도 {h['similarity']:.2f}")
+            st.text(body[:300] + "…")
