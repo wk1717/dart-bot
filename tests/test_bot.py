@@ -15,6 +15,7 @@ import backfill
 import backtest
 import bot
 import prices
+import rag
 import trader
 
 TODAY = date.today().strftime("%Y%m%d")
@@ -766,3 +767,46 @@ class TraderModeTest(unittest.TestCase):
             self.assertNotEqual(real.TOKEN_PATH.name, "kis_token.json")
         importlib.reload(trader)  # 다른 테스트는 모의 기준
         self.assertEqual(trader.MODE, "mock")
+
+
+class RagTest(unittest.TestCase):
+    def test_split_overlaps_and_heads(self):
+        parts = rag.split("가" * 1500, "[20261211] 회사 제목")
+        self.assertEqual(len(parts), 2)  # 0~800, 700~1500
+        self.assertTrue(all(p.startswith("[20261211] 회사 제목\n") for p in parts))
+        self.assertEqual(len(rag.split("짧음", "h")), 1)
+
+    def test_ingest_skips_done_and_saves_chunks(self):
+        rows = [{"rcept_no": "1", "corp_name": "가", "report_nm": "r", "rcept_dt": "20261211"},
+                {"rcept_no": "2", "corp_name": "나", "report_nm": "r", "rcept_dt": "20261211"}]
+        saved = []
+
+        def sb(method, path, body=None, prefer=None):
+            if path.startswith("disclosures"): return rows
+            if path.startswith("chunks?select"): return [{"rcept_no": "1"}]  # 1은 이미 넣음
+            saved.extend(body)
+
+        with mock.patch("bot.sb", sb), mock.patch("rag.doc_text", return_value="본문" * 500), \
+                mock.patch("rag.embed", side_effect=lambda t, k: ([[0.0]] * len(t), 10)), \
+                mock.patch("time.sleep"), mock.patch("sys.stdout", io.StringIO()):
+            rag.ingest(2)
+        self.assertEqual({c["rcept_no"] for c in saved}, {"2"})
+        self.assertEqual([c["seq"] for c in saved], [0, 1])
+
+    def test_ask_sends_chunks_and_joins_text(self):
+        hits = [{"rcept_no": "20261211000363", "text": "h\n무상수증", "similarity": 0.4}]
+        msg = mock.Mock(stop_reason="end_turn", content=[mock.Mock(type="thinking"), mock.Mock(type="text", text="답")])
+        fake = mock.Mock()
+        fake.Anthropic.return_value.messages.create.return_value = msg
+        with mock.patch.dict("sys.modules", anthropic=fake), mock.patch("rag.search", return_value=hits):
+            answer, got = rag.ask("질문")
+        self.assertEqual((answer, got), ("답", hits))
+        sent = fake.Anthropic.return_value.messages.create.call_args.kwargs
+        self.assertIn('접수번호="20261211000363"', sent["messages"][0]["content"])
+        self.assertEqual(sent["model"], "claude-haiku-5-5")
+
+    def test_grade(self):
+        case = {"rcept_no": "1", "expect": ["10억", "1,000,000,000"]}
+        self.assertEqual(rag.grade(case, "계약금액은\n10억 원", [{"rcept_no": "1"}]), (True, True))
+        self.assertEqual(rag.grade(case, "모름", [{"rcept_no": "2"}]), (False, False))
+        self.assertEqual(rag.grade({"rcept_no": None, "expect": ["찾을 수 없"]}, "공시에서 찾을 수 없음", []), (None, True))
