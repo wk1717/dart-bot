@@ -115,23 +115,37 @@ SYSTEM = """너는 한국 상장사 공시를 읽어 주는 도우미다.
 "답변:" 같은 머리말 없이 바로 답한다. 문장마다 근거 조각의 접수번호를 [20261211000363]처럼 붙인다. 투자 추천이나 매수·매도 의견은 말하지 않는다."""
 
 
-def ask(q, k=5, hits=None):
-    """비슷한 조각 k개를 찾아 Claude(Haiku)가 그것만 보고 답함. (답, 근거 조각들) 반환
-    hits를 주면 다시 검색 안 함 (대시보드: 화면에 보인 근거로 답하고, Voyage 호출도 아낌)"""
-    import anthropic  # 대시보드·수집만 돌릴 땐 필요 없어서 여기서
-
-    hits = hits or search(q, k)
+def _request(q, hits):
     docs = "\n\n".join(f'<조각 접수번호="{h["rcept_no"]}">\n{h["text"]}\n</조각>' for h in hits)
-    msg = anthropic.Anthropic().messages.create(
+    return dict(
         model="claude-haiku-5-5",
         max_tokens=1024,
         output_config={"effort": "low"},  # 조각 요약이라 깊게 생각할 일 없음
         system=SYSTEM,
         messages=[{"role": "user", "content": f"<공시>\n{docs}\n</공시>\n\n질문: {q}"}],
     )
+
+
+def ask(q, k=5, hits=None):
+    """비슷한 조각 k개를 찾아 Claude(Haiku)가 그것만 보고 답함. (답, 근거 조각들) 반환
+    hits를 주면 다시 검색 안 함 (대시보드: 화면에 보인 근거로 답하고, Voyage 호출도 아낌)"""
+    import anthropic  # 대시보드·수집만 돌릴 땐 필요 없어서 여기서
+
+    hits = hits or search(q, k)
+    msg = anthropic.Anthropic().messages.create(**_request(q, hits))
     if msg.stop_reason == "refusal":
         return "답변이 거절됐어요.", hits
     return "".join(b.text for b in msg.content if b.type == "text"), hits
+
+
+def ask_stream(q, hits):
+    """ask와 같은데 답을 글자 나오는 대로 넘김 (대시보드 채팅)"""
+    import anthropic
+
+    with anthropic.Anthropic().messages.stream(**_request(q, hits)) as s:
+        yield from s.text_stream
+        if s.get_final_message().stop_reason == "refusal":
+            yield "\n\n(답변이 거절됐어요.)"
 
 
 def grade(case, answer, hits):

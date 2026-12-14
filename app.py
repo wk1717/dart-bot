@@ -229,6 +229,7 @@ def rag_search(q):
 
 
 EXAMPLES = ["한미반도체 신탁 계약금액은?", "피스피스스튜디오는 자사주를 왜 취득했어?", "가장 최근 무상증자 공시는?"]
+NOTICE = "자사주취득·자사주신탁·무상증자 공시 원문만 보고 답해요. 투자 판단 근거로 쓰지 마세요."
 
 
 def dart_url(rcept_no):
@@ -256,11 +257,6 @@ def cite(answer, docs):
             order.append(no)
         return f"[[{order.index(no) + 1}]]({dart_url(no)})"
     return re.sub(r"\[(\d{14})\]", num, answer)
-
-
-@st.cache_data(ttl=86400, show_spinner=False)
-def rag_ask(q, hits):
-    return rag.ask(q, hits=hits)
 
 
 @st.cache_resource
@@ -451,38 +447,65 @@ with tab3:
                 "공시": found["report_nm"].map(html.escape),
             }))
 
-with tab6:
-    st.caption("자사주취득·자사주신탁·무상증자 공시 원문에서 찾아 줘요")
-    st.pills("예시", EXAMPLES, key="rag_pick", label_visibility="collapsed",
-             on_change=lambda: st.session_state.update(rag_q=st.session_state.rag_pick or ""))
-    q = st.text_input("질문", key="rag_q", max_chars=200, placeholder="예) 코리아에프티는 어느 증권사와 신탁계약을 맺었어?")
-    docs, chunks = [], []
-    if q:
-        try:
-            docs, chunks = rag_search(q)
-        except RuntimeError as e:
-            st.warning("검색이 잠깐 몰렸어요. 1분 뒤에 다시 해 주세요." if "429" in str(e) else f"검색 실패: {e}")
-    if docs:
-        if st.button("요약해서 답하기", type="primary"):
-            today, used = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d"), ask_count()
-            if used.get(today, 0) >= ASK_LIMIT:
-                st.warning(f"오늘 답변 {ASK_LIMIT}번을 다 썼어요. 아래 근거 공시는 계속 볼 수 있어요.")
-            else:
-                used[today] = used.get(today, 0) + 1
-                st.session_state.rag_asked = q
-        if st.session_state.get("rag_asked") == q:
-            with st.container(border=True):
-                st.markdown("**답변**")
-                try:
-                    with st.spinner("공시 읽는 중"):
-                        answer, _ = rag_ask(q, chunks)
-                    st.markdown(cite(answer, docs))
-                    st.caption("공시 원문만 보고 만든 요약이에요. 투자 판단 근거로 쓰지 마세요.")
-                except Exception as e:
-                    st.warning(f"답변 실패: {e}")
-        st.markdown("**근거 공시**")
+def sources(docs):
+    with st.expander(f"근거 공시 {len(docs)}건"):
         for i, h in enumerate(docs, 1):
             day, corp, kind, body = chunk_card(h)
-            with st.container(border=True):
-                st.markdown(f"**[{i}] {corp}** · {kind} · {day} · [원문 보기]({dart_url(h['rcept_no'])})")
-                st.caption(body[:250] + "…")
+            st.markdown(f"**[{i}] [{corp}]({dart_url(h['rcept_no'])})** · {kind} · {day}")
+            st.caption(body[:200] + "…")
+
+
+def reply(q):
+    """질문 하나 → 검색 → 답을 흘려 보여줌. 대화 기록에 남길 dict 반환"""
+    today, used = datetime.now(ZoneInfo("Asia/Seoul")).strftime("%Y%m%d"), ask_count()
+    if used.get(today, 0) >= ASK_LIMIT:
+        text = f"오늘 답변 {ASK_LIMIT}번을 다 썼어요. 내일 다시 물어봐 주세요."
+        st.markdown(text)
+        return {"q": q, "a": text, "docs": []}
+    try:
+        with st.spinner("공시 찾는 중"):
+            docs, chunks = rag_search(q)
+    except RuntimeError as e:
+        text = "검색이 잠깐 몰렸어요. 1분 뒤에 다시 물어봐 주세요." if "429" in str(e) else f"검색 실패: {e}"
+        st.markdown(text)
+        return {"q": q, "a": text, "docs": []}
+    used[today] = used.get(today, 0) + 1
+    box, text = st.empty(), ""
+    try:
+        for part in rag.ask_stream(q, chunks):
+            text += part
+            box.markdown(cite(text, docs) + "▌")
+    except Exception as e:
+        text += f"\n\n(답변 중 오류: {e})"
+    box.markdown(cite(text, docs))
+    if docs:
+        sources(docs)
+    return {"q": q, "a": text, "docs": docs}
+
+
+with tab6:
+    chat = st.session_state.setdefault("chat", [])
+    picked = None
+    if not chat:
+        st.markdown("#### 공시에 대해 물어보세요")
+        st.caption(NOTICE)
+        cols = st.columns(len(EXAMPLES))
+        for col, ex in zip(cols, EXAMPLES):
+            if col.button(ex, width="stretch"):
+                picked = ex
+    for turn in chat:
+        with st.chat_message("user"):
+            st.markdown(turn["q"])
+        with st.chat_message("assistant"):
+            st.markdown(cite(turn["a"], turn["docs"]))
+            if turn["docs"]:
+                sources(turn["docs"])
+    q = st.chat_input("예) 코리아에프티는 어느 증권사와 신탁계약을 맺었어?", max_chars=200) or picked
+    if q:
+        with st.chat_message("user"):
+            st.markdown(q)
+        with st.chat_message("assistant"):
+            chat.append(reply(q))
+        st.rerun()  # 예시 버튼 치우고 기록에서 다시 그림
+    if chat:
+        st.caption(NOTICE)
