@@ -43,9 +43,3 @@ jobs:
           git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
             commit -m "chore: 공시 유형별 통계 주간 갱신"
           git push
-      # 새 공시 원문을 RAG(대시보드 공시 질문)에 추가. 이미 넣은 건 건너뜀
-      # Voyage 무료 한도(분당 1만 토큰)라 건당 ~30초. 실패해도 위 통계 커밋은 이미 끝남
-      - name: 새 공시 원문 수집 (RAG)
-        env:
-          VOYAGE_API_KEY: ${{ secrets.VOYAGE_API_KEY }}
-        run: python3 rag.py ingest 100
