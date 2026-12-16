@@ -16,7 +16,7 @@ python3 trader.py settle 15:40 실행. 매도 체결가로 수익률 계산해�
 - 매입 비율(취득예정 주식 / 상장주식) 1% 미만은 효과 없음(-0.14%, p 0.726) → 안 삼. 큰 것부터 삼
 - 자사주신탁(자기주식취득 신탁계약): 매입 비율(계약금액 / 시총) 2% 이상만, 5거래일째 매도. 자사주와 비율로 같이 줄 세움
   백테스트 자사주만 +84.0% → 신탁 2%·5일 추가 +219.7%, 최대낙폭 -4.4% → -4.0% (비용 후, 2023-11~2026-12)
-- 무상증자(모의만): 8거래일째 매도, 권리락이 먼저 오면 그 전날 매도. 자리는 자사주 다음
+- 무상증자: 8거래일째 매도, 권리락이 먼저 오면 그 전날 매도. 자리는 자사주 다음
   백테스트 자사주만 +81.1% → 무상증자 8일 추가 +128.0% (비용 후, 2023-11~2026-11)
 """
 import json
@@ -38,7 +38,7 @@ _CONF = {
              "evening": False,  # 모의투자는 시간외 주문유형을 안 받음 (40970000)
              "tr": {"balance": "VTTC8434R", "buy": "VTTC0012U", "sell": "VTTC0011U", "fill": "VTTC8001R", "psbl": "VTTC8908R"}},
     "real": {"base": "https://openapi.koreainvestment.com:9443", "env": "KIS_REAL_", "label": "실전",
-             "budget": 0.33, "account_id": 2, "token": "kis_token_real.json", "bonus": False,
+             "budget": 0.33, "account_id": 2, "token": "kis_token_real.json", "bonus": True,
              "evening": False,  # 시간외 단일가 폐지(APBK3060). 애프터마켓 주문코드 확인되면 다시 켬
              "tr": {"balance": "TTTC8434R", "buy": "TTTC0012U", "sell": "TTTC0011U", "fill": "TTTC0081R", "psbl": "TTTC8908R"}},
 }
