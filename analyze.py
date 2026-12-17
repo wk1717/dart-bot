@@ -56,9 +56,22 @@ def load_events():
     return events
 
 
-def cached(path, keys, fetch):
+def latest_by(events, key="corp_code"):
+    """{회사: 가장 최근 공시일} → cached의 latest"""
+    out = {}
+    for e in events:
+        out[e[key]] = max(out.get(e[key], ""), e["rcept_dt"])
+    return out
+
+
+def cached(path, keys, fetch, latest=None):
+    """키별 조회 결과를 path에 쌓아 둠. 없는 키만 받음
+    latest({키: 최근 공시일})를 주면 지난번 저장(_until) 이후 새 공시가 나온 키도 다시 받음.
+    회사별 상세는 회사 단위라, 이게 없으면 이미 받은 회사의 새 공시가 안 들어감"""
     data = json.loads(path.read_text()) if path.exists() else {}
-    for n, k in enumerate(k for k in keys if k not in data):
+    until = data.get("_until")  # 없으면 처음 쌓는 중 → 없는 키만 (끊겨도 받은 만큼 이어감)
+    redo = {k for k, d in latest.items() if d >= until} if latest and until else set()
+    for n, k in enumerate(k for k in keys if k not in data or k in redo):
         try:
             data[k] = fetch(k)
         except Exception as e:
@@ -66,6 +79,8 @@ def cached(path, keys, fetch):
             data[k] = None
         if n % 50 == 49:
             path.write_text(json.dumps(data))  # 끊겨도 이어서
+    if latest:
+        data["_until"] = max(latest.values())  # 다 받은 뒤에만 → 중간에 끊기면 다음에 다시
     path.write_text(json.dumps(data))
     return data
 
@@ -86,8 +101,9 @@ def insider_detail(corp_code):
 
 def split_insider(events):
     """임원·주요주주 보고를 그날 회사 전체 순증감으로 매수/매도로 나눔. 0이면 뺌"""
-    corps = sorted({e["corp_code"] for e in events if e["category"] == INSIDER})
-    detail = cached(INSIDER_PATH, corps, insider_detail) if corps else {}
+    mine = [e for e in events if e["category"] == INSIDER]
+    corps = sorted({e["corp_code"] for e in mine})
+    detail = cached(INSIDER_PATH, corps, insider_detail, latest_by(mine)) if corps else {}
     out = []
     for e in events:
         if e["category"] == INSIDER:

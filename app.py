@@ -391,6 +391,7 @@ with tab5:
             gray = '<span style="opacity:.5">체결 대기</span>'
             show(pd.DataFrame({
                 "종목": held["corp_name"],
+                "유형": held["rcept_no"].map(lambda r: cats.get(r, "-")),
                 "수량": held["qty"].map("{:,}주".format),
                 "매수 평균가": [f"{p:,.0f}원" if f else gray for p, f in zip(held["buy_price"], filled)],
                 "현재가": held["stock_code"].map(now).map("{:,}원".format),

@@ -810,3 +810,28 @@ class RagTest(unittest.TestCase):
         self.assertEqual(rag.grade(case, "계약금액은\n10억 원", [{"rcept_no": "1"}]), (True, True))
         self.assertEqual(rag.grade(case, "모름", [{"rcept_no": "2"}]), (False, False))
         self.assertEqual(rag.grade({"rcept_no": None, "expect": ["찾을 수 없"]}, "공시에서 찾을 수 없음", []), (None, True))
+
+
+class CachedTest(unittest.TestCase):
+    def test_refetch_only_corps_with_new_filings(self):
+        with tempfile.TemporaryDirectory() as d:
+            path, calls = Path(d) / "c.json", []
+            fetch = lambda k: calls.append(k) or k.upper()
+            analyze.cached(path, ["a", "b"], fetch, {"a": "20261201", "b": "20261205"})
+            self.assertEqual(calls, ["a", "b"])
+            calls.clear()
+            # 다음 주: b만 새 공시(12/12), c는 처음 보는 회사
+            data = analyze.cached(path, ["a", "b", "c"], fetch, {"a": "20261201", "b": "20261212", "c": "20261210"})
+            self.assertEqual(sorted(calls), ["b", "c"])
+            self.assertEqual(data["_until"], "20261212")
+            calls.clear()
+            analyze.cached(path, ["a", "b", "c"], fetch)  # latest 없으면 예전처럼 없는 키만
+            self.assertEqual(calls, [])
+
+    def test_unfinished_cache_continues_missing_only(self):
+        # 끊긴 첫 수집(_until 없음)은 받은 건 두고 나머지만 → CI가 시간 제한에 걸려도 다음에 이어감
+        with tempfile.TemporaryDirectory() as d:
+            path, calls = Path(d) / "c.json", []
+            path.write_text(json.dumps({"a": 1}))
+            data = analyze.cached(path, ["a", "b"], lambda k: calls.append(k), {"a": "20240101", "b": "20240102"})
+            self.assertEqual((calls, data["_until"]), (["b"], "20240102"))

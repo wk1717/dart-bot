@@ -26,16 +26,35 @@ jobs:
       KIS_ACCOUNT: ${{ secrets.KIS_ACCOUNT }}
     steps:
       - uses: actions/checkout@v5
-      # 주가는 매번 전부 다시 받음 (~7분). 상장주식수만 지난주 것 이어 씀 (KIS 조회가 1초에 1건이라 느림)
-      # DART 상세는 회사별 캐시라 새 공시가 안 들어감 → 매번 새로
-      - uses: actions/cache@v4
+      # 주가는 매번 전부 다시 받음. 상장주식수(KIS 1초 1건)와 회사별 DART 상세는 지난주 것 이어 씀
+      # DART 상세는 지난번 이후 새 공시가 나온 회사만 다시 받음 (analyze.cached의 latest)
+      # 저장은 따로 always() → 단계가 시간 제한에 걸려도 받은 만큼 남김 (처음엔 몇 번 돌아야 다 쌓임)
+      - uses: actions/cache/restore@v4
         with:
-          path: data/shares.json
+          path: |
+            data/shares.json
+            data/insider_detail.json
+            data/buyback_detail.json
+            data/trust_detail.json
+            data/bonus_size.json
           key: stats-${{ github.run_id }}
           restore-keys: stats-
       - run: python3 prices.py
+        timeout-minutes: 55
       - run: python3 analyze.py
+        timeout-minutes: 20
       - run: python3 buyback.py
+        timeout-minutes: 10
+      - uses: actions/cache/save@v4
+        if: always()
+        with:
+          path: |
+            data/shares.json
+            data/insider_detail.json
+            data/buyback_detail.json
+            data/trust_detail.json
+            data/bonus_size.json
+          key: stats-${{ github.run_id }}
       - name: 바뀐 통계 커밋
         run: |
           git add data/event_stats.csv data/size_stats.csv
