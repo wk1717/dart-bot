@@ -52,9 +52,10 @@ def main():
     all_events = analyze.load_events()
     events = {k: [e for e in all_events if e["category"] == k and (k != "무상증자" or trader.is_bonus(e))] for k in KINDS}
     corps = lambda k: sorted({e["corp_code"] for e in events[k]})
-    detail = {"자사주취득": analyze.cached(DETAIL_PATH, corps("자사주취득"), since_start(trader.dart_buyback)),
-              "자사주신탁": analyze.cached(TRUST_PATH, corps("자사주신탁"), since_start(trader.dart_trust)),
-              "무상증자": analyze.cached(BONUS_PATH, corps("무상증자"), since_start(bonus_size))}
+    fetch = lambda k, path, f: analyze.cached(path, corps(k), since_start(f), analyze.latest_by(events[k]))
+    detail = {"자사주취득": fetch("자사주취득", DETAIL_PATH, trader.dart_buyback),
+              "자사주신탁": fetch("자사주신탁", TRUST_PATH, trader.dart_trust),
+              "무상증자": fetch("무상증자", BONUS_PATH, bonus_size)}
     shares = analyze.cached(SHARES_PATH, sorted({e["stock_code"] for k in ["자사주취득", "자사주신탁"] for e in events[k]}),
                             listed_shares)
     index = {cls: {d: (o, c) for d, o, c in analyze.load_prices(s)} for cls, s in [("Y", "KOSPI"), ("K", "KOSDAQ")]}
