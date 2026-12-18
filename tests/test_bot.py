@@ -594,9 +594,15 @@ class TraderLedgerTest(BuyTestCase):
             return trades if method == "GET" else None
 
         with mock.patch("bot.sb", sb), mock.patch("trader.fill", side_effect=lambda c, *a: (5, 100.0) if c == "B" else None):
-            lines = trader.drop_unfilled_evening("20261117")
+            lines = trader.drop_unfilled("20261117")
         self.assertEqual(deleted, ["trades?mode=eq.mock&rcept_no=eq.20261117000001"])
         self.assertEqual(lines, ["다시 삼 에이: 어제 시간외 미체결"])
+
+        deleted.clear()  # 같은 장부, 아침 매수 정리 (15:40): 씨만 대상
+        with mock.patch("bot.sb", sb), mock.patch("trader.fill", return_value=None):
+            lines = trader.drop_unfilled("20261117", evening=False)
+        self.assertEqual(deleted, ["trades?mode=eq.mock&rcept_no=eq.20261116000003"])
+        self.assertEqual(lines, ["취소 씨: 오늘 미체결"])
 
     def test_evening_trade_sold_same_day_as_morning_trade(self):
         days = ["20261116", "20261117", "20261118"]  # 오늘 19일

@@ -289,20 +289,21 @@ def is_evening(t):
     return t["rcept_no"][:8] == t["buy_date"]
 
 
-def drop_unfilled_evening(prev):
-    """전 거래일 시간외 주문 중 하나도 안 체결된 건 장부에서 지움 → 오늘 아침에 평소대로 삼"""
+def drop_unfilled(day, evening=True):
+    """그날 주문 중 하나도 안 체결된 건 장부에서 지움 (당일 주문이라 증권사에선 이미 사라짐)
+    시간외: 다음 날 아침에 → 평소대로 다시 삼. 아침: 15:40 정산 때 → 시가가 주문가(+10%)를 넘은 것. 다시 안 삼"""
     lines = []
-    for t in bot.sb("GET", book(f"select=rcept_no,stock_code,corp_name,buy_date&buy_date=eq.{prev}&sell_date=is.null")):
-        if not is_evening(t):
+    for t in bot.sb("GET", book(f"select=rcept_no,stock_code,corp_name,buy_date&buy_date=eq.{day}&sell_date=is.null")):
+        if is_evening(t) != evening:
             continue
         try:
-            if fill(t["stock_code"], "buy", prev):
+            if fill(t["stock_code"], "buy", day):
                 continue
         except Exception as e:  # 모르면 남겨둠 (두 번 사는 것보다 놓치는 게 나음)
-            lines.append(f"확인 필요 {t['corp_name']}: 시간외 체결 조회 {e}")
+            lines.append(f"확인 필요 {t['corp_name']}: {'시간외 ' if evening else ''}체결 조회 {e}")
             continue
         bot.sb("DELETE", book(f"rcept_no=eq.{t['rcept_no']}"))
-        lines.append(f"다시 삼 {t['corp_name']}: 어제 시간외 미체결")
+        lines.append(f"다시 삼 {t['corp_name']}: 어제 시간외 미체결" if evening else f"취소 {t['corp_name']}: 오늘 미체결")
     return lines
 
 
@@ -364,7 +365,7 @@ def buy(today=None, evening=False):
     today = today or date.today().strftime("%Y%m%d")
     days = trading_days(today)
     # 저녁엔 오늘 공시, 아침엔 전 거래일 공시
-    lines = [] if evening else drop_unfilled_evening(days[-1])
+    lines = [] if evening else drop_unfilled(days[-1])
     if evening:
         days = days + [today]
     cats = f"in.({CATEGORY},{TRUST}" + (",무상증자)" if CONF["bonus"] else ")")
@@ -521,6 +522,9 @@ def settle(today=None):
     check_env()
     today = today or date.today().strftime("%Y%m%d")
     fill_buy_prices()  # 09:05 뒤 재시도·추가 체결분
+    unfilled = drop_unfilled(today, evening=False)  # 안 지우면 매도일까지 자리만 차지
+    if unfilled:
+        report("미체결 정리", unfilled)
     trades = bot.sb("GET", book("select=rcept_no,corp_name,stock_code,buy_date,sell_date"
                            "&sell_odno=not.is.null&sell_price=is.null"))
     if trades:
@@ -561,7 +565,7 @@ def reconcile():
 
 
 def report(kind, lines):
-    text = f"{ {'매수': '📈', '시간외 매수': '🌙', '매도': '📉', '대사 불일치': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
+    text = f"{ {'매수': '📈', '시간외 매수': '🌙', '매도': '📉', '대사 불일치': '⚠️', '미체결 정리': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
     print(text)
     if lines:
         bot.send_telegram(text)
