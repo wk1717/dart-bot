@@ -4,6 +4,10 @@
 python3 trader.py buy    08:40 실행. 전 거래일 공시 종목을 시세 +10% 지정가로 매수 → 09:00 시가 체결
                          09:05에 한 번 더 실행. 08:40 주문이 거절된 것만 다시 삼 (산 건 trades에 있어서 건너뜀)
                          끝에 체결된 매수가를 buy_price에, 계좌 잔고를 account에 저장 (화면용)
+python3 trader.py intraday 장중(09:00~15:20) 공시 수집 직후 실행. 이번 수집에 새로 들어온 오늘 공시를 바로 삼 (주문은 아침과 같은 +10% 지정가)
+                         첫 실행(09:10 전)은 장 전에 올라온 오늘 공시까지. 산 건 아침에 산 것과 같은 날 팖 (공시 당일 매수)
+                         백테스트(intraday.py, 최근 1년 278건): 공시 10분 뒤 매수가 다음 날 시가보다 평균 +2.47%p
+                         15:40까지 하나도 안 체결된 건 장부에서 지움 → 다음 날 아침 평소대로 삼
 python3 trader.py evening 16:30·17:30 실행. 그날 공시 종목을 시간외 단일가(16:00~18:00, 10분마다 체결)로 매수
                          상한(종가 +10%)으로 내서 체결가로 삼. 18:00까지 하나도 안 체결된 건 다음 날 08:40 매수가 지우고 평소대로 삼
                          이렇게 산 건 아침에 산 것과 같은 날 팖 (하루 더 들고 있음)
@@ -285,25 +289,27 @@ def pick_signals(rows, days, done, held):
 
 
 def is_evening(t):
-    """공시 당일 시간외에 산 거래 (접수번호 앞 8자리 = 공시일)"""
+    """공시 당일에 산 거래(장중·시간외). 접수번호 앞 8자리 = 공시일. 하루 더 들고 있음"""
     return t["rcept_no"][:8] == t["buy_date"]
 
 
-def drop_unfilled(day, evening=True):
+def drop_unfilled(day, only_same_day=True):
     """그날 주문 중 하나도 안 체결된 건 장부에서 지움 (당일 주문이라 증권사에선 이미 사라짐)
-    시간외: 다음 날 아침에 → 평소대로 다시 삼. 아침: 15:40 정산 때 → 시가가 주문가(+10%)를 넘은 것. 다시 안 삼"""
+    공시 당일 매수(장중·시간외)는 지우면 다음 날 아침에 평소대로 다시 삼. 아침 매수는 시가가 주문가(+10%)를 넘은 것, 다시 안 삼
+    아침 매수 때(only_same_day): 전날 시간외만. 15:40 정산 때: 오늘 것 전부"""
     lines = []
     for t in bot.sb("GET", book(f"select=rcept_no,stock_code,corp_name,buy_date&buy_date=eq.{day}&sell_date=is.null")):
-        if is_evening(t) != evening:
+        same_day = is_evening(t)
+        if only_same_day and not same_day:
             continue
         try:
             if fill(t["stock_code"], "buy", day):
                 continue
         except Exception as e:  # 모르면 남겨둠 (두 번 사는 것보다 놓치는 게 나음)
-            lines.append(f"확인 필요 {t['corp_name']}: {'시간외 ' if evening else ''}체결 조회 {e}")
+            lines.append(f"확인 필요 {t['corp_name']}: 체결 조회 {e}")
             continue
         bot.sb("DELETE", book(f"rcept_no=eq.{t['rcept_no']}"))
-        lines.append(f"다시 삼 {t['corp_name']}: 어제 시간외 미체결" if evening else f"취소 {t['corp_name']}: 오늘 미체결")
+        lines.append(f"다음 아침에 삼 {t['corp_name']}: 공시 당일 미체결" if same_day else f"취소 {t['corp_name']}: 오늘 미체결")
     return lines
 
 
@@ -357,24 +363,50 @@ def is_retry(evening):
     return datetime.now().hour >= (17 if evening else 9)
 
 
-def buy(today=None, evening=False):
+def intraday_since(now):
+    """장중 매수가 볼 공시의 saved_at 하한. 장 밖이면 None
+    첫 실행(09:10 전)은 장 전 공시까지 → 오늘 0시. 그 뒤엔 방금 수집이 새로 넣은 것만 (건너뜀 알림이 10분마다 반복되지 않게)"""
+    if not "0900" <= f"{now:%H%M}" < "1520":
+        return None
+    if f"{now:%H%M}" < "0910":
+        return f"{now:%Y-%m-%d}T00:00"
+    run = bot.sb("GET", "runs?select=started_at&ok=eq.1&order=started_at.desc&limit=1")
+    return run[0]["started_at"] if run else None
+
+
+def buy(today=None, evening=False, intraday=False):
     check_env()
     if evening and not CONF["evening"]:
         print(f"{CONF['label']}는 시간외 매수 안 함")
         return
     today = today or date.today().strftime("%Y%m%d")
-    days = trading_days(today)
-    # 저녁엔 오늘 공시, 아침엔 전 거래일 공시
-    lines = [] if evening else drop_unfilled(days[-1])
-    if evening:
-        days = days + [today]
     cats = f"in.({CATEGORY},{TRUST}" + (",무상증자)" if CONF["bonus"] else ")")
-    rows = bot.sb("GET", f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm,category"
-                         f"&category={cats}&rcept_dt=gt.{days[-2]}&corp_cls=in.({','.join(bot.LISTED)})")
+    query = (f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm,category"
+             f"&category={cats}&corp_cls=in.({','.join(bot.LISTED)})")
+    if intraday:  # 10분마다 돌아서 공시 없으면 KIS·네이버 안 부르고 끝냄
+        since = intraday_since(datetime.now())
+        rows = bot.sb("GET", f"{query}&rcept_dt=eq.{today}&saved_at=gte.{since}") if since else []
+        if not rows:
+            print("장중 매수 대상 없음" if since else "장 시간 아님")
+            return
+    days = trading_days(today)
+    if intraday and prices.fetch_chart("KOSPI", 1)[-1][0] != today:
+        print("오늘 휴장")
+        return
+    # 공시 당일 매수(장중·저녁)엔 오늘 공시, 아침엔 전 거래일 공시
+    same_day = evening or intraday
+    lines = [] if same_day else drop_unfilled(days[-1])
+    if same_day:
+        days = days + [today]
+    if not intraday:
+        rows = bot.sb("GET", f"{query}&rcept_dt=gt.{days[-2]}")
     rows = [r for r in rows if r["category"] in (CATEGORY, TRUST) or is_bonus(r)]
     trades = bot.sb("GET", book("select=rcept_no,stock_code,sell_date"))
     open_ = [t for t in trades if not t["sell_date"]]
     signals = pick_signals(rows, days, {t["rcept_no"] for t in trades}, {t["stock_code"] for t in open_})
+    if intraday and not signals:
+        print("장중 매수 대상 없음 (이미 샀거나 보유 중)")
+        return
     in_account = holdings()  # 장부엔 없는데 계좌에 있는 종목은 안 삼 (장부 쓰기가 실패했던 경우 등)
     ranked = []
     for r in signals:
@@ -458,10 +490,10 @@ def buy(today=None, evening=False):
         bot.sb("PATCH", key, {"buy_odno": odno})
         lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"{'신탁 ' if r['category'] == TRUST else ''}매입 비율 {ratio:.2%}" if ratio else "무상증자")
                      + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else ""))
-    if is_retry(evening):  # 건너뜀은 첫 실행 때 이미 알림
+    if not intraday and is_retry(evening):  # 건너뜀은 첫 실행 때 이미 알림
         print("\n".join(l for l in lines if l.startswith("건너뜀")))
         lines = [l for l in lines if not l.startswith("건너뜀")]
-    report("시간외 매수" if evening else "매수", lines)
+    report("장중 매수" if intraday else "시간외 매수" if evening else "매수", lines)
     fill_buy_prices()
     save_cash()
 
@@ -522,7 +554,7 @@ def settle(today=None):
     check_env()
     today = today or date.today().strftime("%Y%m%d")
     fill_buy_prices()  # 09:05 뒤 재시도·추가 체결분
-    unfilled = drop_unfilled(today, evening=False)  # 안 지우면 매도일까지 자리만 차지
+    unfilled = drop_unfilled(today, only_same_day=False)  # 안 지우면 매도일까지 자리만 차지
     if unfilled:
         report("미체결 정리", unfilled)
     trades = bot.sb("GET", book("select=rcept_no,corp_name,stock_code,buy_date,sell_date"
@@ -565,7 +597,7 @@ def reconcile():
 
 
 def report(kind, lines):
-    text = f"{ {'매수': '📈', '시간외 매수': '🌙', '매도': '📉', '대사 불일치': '⚠️', '미체결 정리': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
+    text = f"{ {'매수': '📈', '장중 매수': '⚡', '시간외 매수': '🌙', '매도': '📉', '대사 불일치': '⚠️', '미체결 정리': '⚠️'}.get(kind, '💰')} {datetime.now():%m/%d} {CONF['label']} {kind}\n" + ("\n".join(lines) or "대상 없음")
     print(text)
     if lines:
         bot.send_telegram(text)
@@ -573,12 +605,12 @@ def report(kind, lines):
 
 if __name__ == "__main__":
     cmd = sys.argv[1:2]
-    run = {"buy": buy, "evening": lambda: buy(evening=True), "sell": sell, "settle": settle, "reconcile": reconcile}.get(cmd[0] if cmd else "")
+    run = {"buy": buy, "intraday": lambda: buy(intraday=True), "evening": lambda: buy(evening=True), "sell": sell, "settle": settle, "reconcile": reconcile}.get(cmd[0] if cmd else "")
     if not run:
         sys.exit(__doc__)
     try:
         run()
     except Exception as e:
-        name = {"buy": "매수", "evening": "시간외 매수", "sell": "매도", "settle": "정산", "reconcile": "대사"}[cmd[0]]
+        name = {"buy": "매수", "intraday": "장중 매수", "evening": "시간외 매수", "sell": "매도", "settle": "정산", "reconcile": "대사"}[cmd[0]]
         bot.alert_error(f"trader {MODE} {cmd[0]}: {type(e).__name__}: {e}", title=f"{CONF['label']} {name} 실패")
         sys.exit(f"실패: {type(e).__name__}: {e}")
