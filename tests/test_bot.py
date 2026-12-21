@@ -572,6 +572,46 @@ class TraderLedgerTest(BuyTestCase):
         cap.assert_called_once_with("A", 11000)
         self.assertIn("시간외 매수", send.call_args.args[0])
 
+    def test_intraday_buys_today_at_morning_limit(self):
+        row = {**self.ROW, "rcept_dt": "20261118"}  # 오늘 장중 공시
+        orders, queries = [], []
+
+        def sb(method, path, body=None, *a, **k):
+            queries.append(path)
+            return [row] if path.startswith("disclosures") else []
+
+        with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
+             mock.patch("trader.intraday_since", return_value="2026-11-18T10:20:00"), \
+             mock.patch("prices.fetch_chart", return_value=[["20261118", "1", "1", "1", "1", "1"]]), \
+             mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value={"r1": "5000"}), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), \
+             mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)), mock.patch("trader.holdings", return_value={}), \
+             mock.patch("trader.order", side_effect=lambda *a: orders.append(a) or "1"), mock.patch("bot.send_telegram") as send, \
+             mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
+            trader.buy("20261118", intraday=True)
+        self.assertEqual(orders, [("buy", "A", 100, "00", 11000)])  # 아침과 같은 +10% 지정가
+        self.assertIn("rcept_dt=eq.20261118&saved_at=gte.2026-11-18T10:20:00", queries[0])  # 방금 수집된 오늘 공시만
+        self.assertIn("장중 매수", send.call_args.args[0])
+        # 장중에 산 건 아침 매수와 같은 날 팖 (공시 당일 매수 → 하루 더)
+        self.assertTrue(trader.is_evening({"rcept_no": "20261118000001", "buy_date": "20261118"}))
+
+    def test_intraday_quiet_without_new_disclosure(self):
+        with mock.patch("trader.check_env"), mock.patch("trader.intraday_since", return_value=None), \
+             mock.patch("bot.sb") as sb, mock.patch("trader.trading_days") as days, mock.patch("trader.kis") as kis:
+            trader.buy("20261118", intraday=True)  # 장 밖
+        sb.assert_not_called(), days.assert_not_called(), kis.assert_not_called()
+        with mock.patch("trader.check_env"), mock.patch("trader.intraday_since", return_value="x"), \
+             mock.patch("bot.sb", return_value=[]), mock.patch("trader.trading_days") as days, mock.patch("trader.kis") as kis:
+            trader.buy("20261118", intraday=True)  # 새 공시 없음
+        days.assert_not_called(), kis.assert_not_called()
+
+    def test_intraday_since(self):
+        self.assertIsNone(trader.intraday_since(datetime(2026, 11, 18, 8, 50)))
+        self.assertIsNone(trader.intraday_since(datetime(2026, 11, 18, 15, 20)))
+        self.assertEqual(trader.intraday_since(datetime(2026, 11, 18, 9, 1)), "2026-11-18T00:00")  # 장 전 공시까지
+        with mock.patch("bot.sb", return_value=[{"started_at": "2026-11-18T10:20:03"}]):
+            self.assertEqual(trader.intraday_since(datetime(2026, 11, 18, 10, 21)), "2026-11-18T10:20:03")
+
     def test_evening_limit_rounds_down_to_tick(self):
         for close, upper, want in [(182200, 243000, 200000),  # 200,420 → 500원 단위
                                    (19500, 25000, 21450),     # 21,450 → 50원 단위
@@ -596,13 +636,13 @@ class TraderLedgerTest(BuyTestCase):
         with mock.patch("bot.sb", sb), mock.patch("trader.fill", side_effect=lambda c, *a: (5, 100.0) if c == "B" else None):
             lines = trader.drop_unfilled("20261117")
         self.assertEqual(deleted, ["trades?mode=eq.mock&rcept_no=eq.20261117000001"])
-        self.assertEqual(lines, ["다시 삼 에이: 어제 시간외 미체결"])
+        self.assertEqual(lines, ["다음 아침에 삼 에이: 공시 당일 미체결"])
 
-        deleted.clear()  # 같은 장부, 아침 매수 정리 (15:40): 씨만 대상
+        deleted.clear()  # 같은 장부, 15:40 정산: 공시 당일 매수·아침 매수 전부 대상
         with mock.patch("bot.sb", sb), mock.patch("trader.fill", return_value=None):
-            lines = trader.drop_unfilled("20261117", evening=False)
-        self.assertEqual(deleted, ["trades?mode=eq.mock&rcept_no=eq.20261116000003"])
-        self.assertEqual(lines, ["취소 씨: 오늘 미체결"])
+            lines = trader.drop_unfilled("20261117", only_same_day=False)
+        self.assertEqual(len(deleted), 3)
+        self.assertEqual(lines[2], "취소 씨: 오늘 미체결")
 
     def test_evening_trade_sold_same_day_as_morning_trade(self):
         days = ["20261116", "20261117", "20261118"]  # 오늘 19일
