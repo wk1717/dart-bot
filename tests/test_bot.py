@@ -589,7 +589,7 @@ class TraderLedgerTest(BuyTestCase):
         self.assertIn("시간외 매수", send.call_args.args[0])
 
     def test_intraday_buys_today_at_morning_limit(self):
-        row = {**self.ROW, "rcept_dt": "20261118"}  # 오늘 장중 공시
+        row = {**self.ROW, "rcept_dt": "20261118", "saved_at": "2026-11-18T10:20:30"}  # 오늘 장중 공시
         orders, queries = [], []
 
         def sb(method, path, body=None, *a, **k):
@@ -610,6 +610,40 @@ class TraderLedgerTest(BuyTestCase):
         self.assertIn("장중 매수", send.call_args.args[0])
         # 장중에 산 건 아침 매수와 같은 날 팖 (공시 당일 매수 → 하루 더)
         self.assertTrue(trader.is_evening({"rcept_no": "20261118000001", "buy_date": "20261118"}))
+
+    def test_intraday_retries_missing_detail_quietly(self):
+        # 10:10에 수집됐지만 DART 상세가 늦게 떠서 못 산 공시 → 10:31 실행이 조용히 다시 봄
+        row = {**self.ROW, "rcept_dt": "20261118", "saved_at": "2026-11-18T10:10:00"}
+        queries = []
+
+        def sb(method, path, body=None, *a, **k):
+            queries.append(path)
+            return [row] if path.startswith("disclosures") else []
+
+        class Now(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return datetime(2026, 11, 18, 10, 31)
+
+        def run(detail):
+            with mock.patch("trader.datetime", Now), mock.patch("trader.check_env"), \
+                 mock.patch("trader.trading_days", return_value=TraderTest.DAYS), \
+                 mock.patch("trader.intraday_since", return_value="2026-11-18T10:30:00"), \
+                 mock.patch("prices.fetch_chart", return_value=[["20261118", "1", "1", "1", "1", "1"]]), \
+                 mock.patch("bot.sb", sb), mock.patch("trader.dart_buyback", return_value=detail), \
+                 mock.patch("trader.quote", return_value=(10000, 100000)), \
+                 mock.patch("trader.max_buy_qty", return_value=(10**9, 10**9)), mock.patch("trader.holdings", return_value={}), \
+                 mock.patch("trader.order", return_value="1") as order, mock.patch("bot.send_telegram") as send, \
+                 mock.patch("trader.fill_buy_prices"), mock.patch("trader.save_cash"):
+                trader.buy("20261118", intraday=True)
+            return order, send
+
+        order, send = run({})  # 아직 상세 없음
+        self.assertIn("saved_at=gte.2026-11-18T10:01:00", queries[0])  # 30분 전 공시까지
+        order.assert_not_called(), send.assert_not_called()  # 건너뜀 알림 반복 안 함
+        order, send = run({"r1": "5000"})  # 상세 뜸 → 삼
+        order.assert_called_once()
+        self.assertIn("매수", send.call_args.args[0])
 
     def test_intraday_quiet_without_new_disclosure(self):
         with mock.patch("trader.check_env"), mock.patch("trader.intraday_since", return_value=None), \

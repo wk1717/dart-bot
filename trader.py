@@ -369,6 +369,9 @@ def is_retry(evening):
     return datetime.now().hour >= (17 if evening else 9)
 
 
+RETRY_MIN = 30  # 장중 매수가 상세 늦게 뜬 공시를 다시 보는 시간
+
+
 def intraday_since(now):
     """장중 매수가 볼 공시의 saved_at 하한. 장 밖이면 None
     첫 실행(09:10 전)은 장 전 공시까지 → 오늘 0시. 그 뒤엔 방금 수집이 새로 넣은 것만 (건너뜀 알림이 10분마다 반복되지 않게)"""
@@ -387,11 +390,16 @@ def buy(today=None, evening=False, intraday=False):
         return
     today = today or date.today().strftime("%Y%m%d")
     cats = f"in.({CATEGORY},{TRUST}" + (",무상증자)" if CONF["bonus"] else ")")
-    query = (f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm,category"
+    query = (f"disclosures?select=rcept_no,rcept_dt,corp_code,stock_code,corp_name,corp_cls,report_nm,category,saved_at"
              f"&category={cats}&corp_cls=in.({','.join(bot.LISTED)})")
+    quiet = set()  # 장중 재시도라 건너뜀 알림 안 보낼 회사
     if intraday:  # 10분마다 돌아서 공시 없으면 KIS·네이버 안 부르고 끝냄
-        since = intraday_since(datetime.now())
-        rows = bot.sb("GET", f"{query}&rcept_dt=eq.{today}&saved_at=gte.{since}") if since else []
+        now = datetime.now()
+        since = intraday_since(now)
+        # DART 상세는 목록보다 몇 분 늦게 채워짐 (12/21 메타바이오메드 3~8분) → 30분 안 된 공시는 다시 봄
+        retry = f"{now - timedelta(minutes=RETRY_MIN):%Y-%m-%dT%H:%M:%S}"
+        rows = bot.sb("GET", f"{query}&rcept_dt=eq.{today}&saved_at=gte.{min(since, retry)}") if since else []
+        quiet = {r["corp_name"] for r in rows if r["saved_at"] < since}
         if not rows:
             print("장중 매수 대상 없음" if since else "장 시간 아님")
             return
@@ -442,7 +450,7 @@ def buy(today=None, evening=False, intraday=False):
         if same_filing(detail, r["rcept_no"]) == TENDER:
             lines.append(f"건너뜀 {r['corp_name']}: 공개매수")
         elif not qty:
-            lines.append(f"건너뜀 {r['corp_name']}: 매입 규모 모름")
+            lines.append(f"건너뜀 {r['corp_name']}: 매입 규모 모름" + (f", {RETRY_MIN}분 동안 다시 확인" if intraday else ""))
         elif ratio < low:
             lines.append(f"건너뜀 {r['corp_name']}: {'신탁 ' if trust else ''}매입 비율 {ratio:.2%} ({low:.0%} 미만)")
         else:
@@ -499,6 +507,7 @@ def buy(today=None, evening=False, intraday=False):
         bot.sb("PATCH", key, {"buy_odno": odno})
         lines.append(f"매수 {r['corp_name']}({r['stock_code']}) {qty}주, " + (f"{'신탁 ' if r['category'] == TRUST else ''}매입 비율 {ratio:.2%}" if ratio else "무상증자")
                      + (f" ⚠️ 현금 부족, {want}주 중" if qty < want else ""))
+    lines = [l for l in lines if not any(l.startswith(f"건너뜀 {n}:") for n in quiet)]
     if not intraday and is_retry(evening):  # 건너뜀은 첫 실행 때 이미 알림
         print("\n".join(l for l in lines if l.startswith("건너뜀")))
         lines = [l for l in lines if not l.startswith("건너뜀")]
