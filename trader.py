@@ -183,9 +183,15 @@ def dart_list(api, corp_code, bgn, end):
     return res["list"]
 
 
+TENDER = "공개매수"
+
+
 def dart_buyback(corp_code, bgn, end):
-    """DART 자기주식 취득 결정 상세 → {접수번호: 취득예정 보통주 수(문자열)}"""
-    return {r["rcept_no"]: r["aqpln_stk_ostk"] for r in dart_list("tsstkAqDecsn", corp_code, bgn, end)}
+    """DART 자기주식 취득 결정 상세 → {접수번호: 취득예정 보통주 수(문자열)}
+    공개매수는 수 대신 "공개매수": 공시 당일 공개매수가 근처까지 오르고 일부만 사 줘서
+    다음 날 사면 손해 (2023-11~ 11건 3일 평균 -3.36%, 장내 매수 414건 +2.34%)"""
+    return {r["rcept_no"]: TENDER if TENDER in r.get("aq_mth", "") else r["aqpln_stk_ostk"]
+            for r in dart_list("tsstkAqDecsn", corp_code, bgn, end)}
 
 
 def dart_trust(corp_code, bgn, end):
@@ -425,14 +431,17 @@ def buy(today=None, evening=False, intraday=False):
         trust = r["category"] == TRUST
         try:
             fetch = dart_trust if trust else dart_buyback
-            qty = buyback_qty(fetch(r["corp_code"], r["rcept_dt"], r["rcept_dt"]), r["rcept_no"])  # 신탁은 금액
+            detail = fetch(r["corp_code"], r["rcept_dt"], r["rcept_dt"])
+            qty = buyback_qty(detail, r["rcept_no"])  # 신탁은 금액
             px, shares = quote(r["stock_code"])
         except Exception as e:
             lines.append(f"실패 {r['corp_name']}: {e}")
             continue
         ratio = qty / (px * shares if trust else shares) if qty else 0
         low = TRUST_MIN if trust else MIN_RATIO
-        if not qty:
+        if same_filing(detail, r["rcept_no"]) == TENDER:
+            lines.append(f"건너뜀 {r['corp_name']}: 공개매수")
+        elif not qty:
             lines.append(f"건너뜀 {r['corp_name']}: 매입 규모 모름")
         elif ratio < low:
             lines.append(f"건너뜀 {r['corp_name']}: {'신탁 ' if trust else ''}매입 비율 {ratio:.2%} ({low:.0%} 미만)")

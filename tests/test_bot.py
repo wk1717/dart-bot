@@ -350,6 +350,22 @@ class TraderTest(BuyTestCase):
         self.assertIn("건너뜀 small: 매입 비율 0.50%", text)
         self.assertIn("매수 big(big) 100주, 매입 비율 5.00%", text)
 
+    def test_tender_offer_skipped(self):
+        rows = [{"rcept_no": "r1", "rcept_dt": "20261117", "corp_code": "c", "stock_code": "M", "corp_name": "메타",
+                 "report_nm": "주요사항보고서(자기주식취득결정)", "category": "자사주취득"}]
+        dart = [{"rcept_no": "r1", "aq_mth": "공개매수", "aqpln_stk_ostk": "3,200,000"}]
+
+        def sb(method, path, body=None, *a, **k):
+            return rows if path.startswith("disclosures") else []
+
+        with mock.patch("trader.check_env"), mock.patch("trader.trading_days", return_value=self.DAYS), \
+             mock.patch("bot.sb", sb), mock.patch("trader.dart_list", return_value=dart), \
+             mock.patch("trader.quote", return_value=(10000, 100000)), mock.patch("trader.holdings", return_value={}), \
+             mock.patch("trader.order") as order, mock.patch("bot.send_telegram") as send, mock.patch("trader.save_cash"):
+            trader.buy("20261118")
+        order.assert_not_called()
+        self.assertIn("건너뜀 메타: 공개매수", send.call_args.args[0])
+
     def test_trust_ratio_by_market_cap(self):
         rows = [{"rcept_no": n, "rcept_dt": "20261117", "corp_code": n, "stock_code": n, "corp_name": n,
                  "report_nm": "주요사항보고서(자기주식취득신탁계약체결결정)", "category": "자사주신탁"} for n in ["s", "b"]]
